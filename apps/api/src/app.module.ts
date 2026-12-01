@@ -5,6 +5,7 @@ import { AiModule } from "./ai/ai.module";
 import { AuthModule } from "./auth/auth.module";
 import { ChannelsModule } from "./channels/channels.module";
 import { ContactsModule } from "./contacts/contacts.module";
+import { CallsIceController } from "./calls/calls-ice.controller";
 import { MetaController } from "./meta.controller";
 import { PrismaModule } from "./prisma/prisma.module";
 import { PushModule } from "./push/push.module";
@@ -34,6 +35,6 @@ import { InvestmentsModule } from "./investments/investments.module";
     InvestmentsModule,
     AdminModule,
   ],
-  controllers: [MetaController],
+  controllers: [MetaController, CallsIceController],
 })
 export class AppModule {}
