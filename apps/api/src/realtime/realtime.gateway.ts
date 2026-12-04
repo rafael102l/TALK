@@ -1151,6 +1151,25 @@ export class RealtimeGateway implements OnGatewayConnection, OnGatewayDisconnect
     return { ok: true };
   }
 
+  @SubscribeMessage("call-cancel-invite")
+  cancelInvite(
+    @ConnectedSocket() client: AuthedSocket,
+    @MessageBody() body: { callId?: string; userId?: string },
+  ) {
+    const call = this.calls.get((body?.callId || "").slice(0, 80));
+    const userId = (body?.userId || "").slice(0, 80);
+    if (!call || !client.userId || call.callerId !== client.userId || !userId || userId === client.userId) {
+      return { ok: false };
+    }
+    if (!this.calls.inCall(call, client.userId)) return { ok: false };
+    if (call.joinedIds.includes(userId) || !call.invitedIds.includes(userId)) return { ok: false };
+    call.invitedIds = call.invitedIds.filter((id) => id !== userId);
+    this.calls.touch(call);
+    this.emitToUser(userId, SOCKET_EVENTS.END_CALL, { callId: call.callId, reason: "cancelled", userId }, false);
+    this.logger.log(`call cancel-invite id=${call.callId} user=${userId}`);
+    return { ok: true };
+  }
+
   @SubscribeMessage(SOCKET_EVENTS.END_CALL)
   endCall(
     @ConnectedSocket() client: AuthedSocket,
