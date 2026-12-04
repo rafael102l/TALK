@@ -43,6 +43,14 @@ export const SOCKET_EVENTS = {
   CALL_EMOJI: "call-emoji",
   CALL_UNAVAILABLE: "call-unavailable",
   CALL_BUSY: "call-busy",
+  /** Callee is already in another call. Their dial stays up. Not CALL_BUSY. */
+  CALL_WAITING: "call-waiting",
+  /** Caller plays one short busy mark. The outgoing call stays open. */
+  CALL_WAIT_TONE: "call-wait-tone",
+  /** The waiting call ended. Clears the card only. Does not hang up the live call. */
+  CALL_WAIT_END: "call-wait-end",
+  /** Open a mesh line between the two calls. Does not start a second call engine. */
+  CALL_MERGE: "call-merge",
   CALL_PEER_JOINED: "call-peer-joined",
   CALL_PEER_LEFT: "call-peer-left",
   /** Missed calls that arrived while this phone had no socket. Sent once on reconnect. */

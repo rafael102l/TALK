@@ -84,6 +84,20 @@ export class CallRegistry {
     return undefined;
   }
 
+  /** Another live call for this person, never the one named here. */
+  otherLive(userId: string, exceptCallId?: string) {
+    return this.busy(userId, exceptCallId);
+  }
+
+  /** The unanswered side call. Does not replace the accepted call. */
+  sideWait(userId: string, activeCallId: string) {
+    for (const call of this.calls.values()) {
+      if (call.callId === activeCallId || call.accepted) continue;
+      if (this.inCall(call, userId)) return call;
+    }
+    return undefined;
+  }
+
   async busyNow(userId: string, exceptCallId?: string) {
     const mem = this.busy(userId, exceptCallId);
     if (mem) return mem;
@@ -118,7 +132,12 @@ export class CallRegistry {
     this.ended.add(callId);
     setTimeout(() => this.ended.delete(callId), 120_000);
     void this.redis.del(this.key(callId));
-    for (const userId of this.partyIds(call)) void this.redis.del(this.busyKey(userId));
+    for (const userId of this.partyIds(call)) {
+      const other = this.busy(userId);
+      if (other) void this.redis.set(this.busyKey(userId), other.callId, CALL_TTL_SEC);
+      else void this.redis.del(this.busyKey(userId));
+      if (call && !call.accepted) void this.redis.del(this.waitKey(userId));
+    }
   }
 
   rememberMissed(userId: string, entry: MissedCall) {
@@ -141,6 +160,10 @@ export class CallRegistry {
     return `talk:busy:${userId}`;
   }
 
+  private waitKey(userId: string) {
+    return `talk:wait:${userId}`;
+  }
+
   private partyIds(call?: LiveCall | null) {
     if (!call) return [];
     return [...new Set([call.callerId, call.calleeId, ...call.invitedIds, ...call.joinedIds])].filter(Boolean);
@@ -151,6 +174,17 @@ export class CallRegistry {
     if (!rest.openedAt) rest.openedAt = Date.now();
     void this.redis.set(this.key(call.callId), JSON.stringify(rest), CALL_TTL_SEC);
     for (const userId of this.partyIds(call)) {
+      const other = this.otherLive(userId, call.callId);
+      if (other?.accepted && !call.accepted) {
+        void this.redis.set(this.waitKey(userId), call.callId, CALL_TTL_SEC);
+        void this.redis.set(this.busyKey(userId), other.callId, CALL_TTL_SEC);
+        continue;
+      }
+      if (other?.accepted && call.accepted) {
+        const keep = (other.openedAt || 0) <= (call.openedAt || 0) ? other.callId : call.callId;
+        void this.redis.set(this.busyKey(userId), keep, CALL_TTL_SEC);
+        continue;
+      }
       void this.redis.set(this.busyKey(userId), call.callId, CALL_TTL_SEC);
     }
   }

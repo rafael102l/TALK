@@ -1070,15 +1070,25 @@ export class RealtimeGateway implements OnGatewayConnection, OnGatewayDisconnect
     const ring = call.invitedIds.filter((id) => !call!.joinedIds.includes(id));
     for (const targetUserId of ring) {
       const toBusy = (await this.calls.busyNow(targetUserId, callId)) ?? this.calls.busy(targetUserId, callId);
+      let samePair = false;
       if (toBusy) {
-        const samePair =
+        samePair =
           (toBusy.callerId === client.userId && toBusy.calleeId === targetUserId) ||
           (toBusy.callerId === targetUserId && toBusy.calleeId === client.userId) ||
           toBusy.invitedIds.includes(client.userId);
         if (!toBusy.accepted || samePair) this.dropStuckCall(toBusy, samePair ? "same-pair" : "callee-ringing");
         else this.ensureExpire(toBusy);
       }
-      if (this.calls.busy(targetUserId, callId) || (await this.calls.busyNow(targetUserId, callId))) {
+      const still = this.calls.busy(targetUserId, callId) || (await this.calls.busyNow(targetUserId, callId));
+      if (still) {
+        if (still.accepted && !samePair) {
+          const previous = this.calls.sideWait(targetUserId, still.callId);
+          if (previous && previous.callId !== call.callId) this.finishLiveCall(previous, "cancelled");
+          this.emitToUser(targetUserId, SOCKET_EVENTS.CALL_WAITING, incoming, false);
+          client.emit(SOCKET_EVENTS.CALL_WAIT_TONE, { callId, userId: targetUserId });
+          this.logger.log(`call-user waiting to=${targetUserId} id=${callId}`);
+          continue;
+        }
         this.logger.warn(`call-user busy to=${targetUserId} id=${callId}`);
         client.emit(SOCKET_EVENTS.CALL_BUSY, { callId, userId: targetUserId });
         continue;
@@ -1088,6 +1098,30 @@ export class RealtimeGateway implements OnGatewayConnection, OnGatewayDisconnect
       this.logger.log(`call-user from=${client.userId} to=${targetUserId} id=${callId} group=${String(group)}`);
     }
     return { ok: true, callId };
+  }
+
+  @SubscribeMessage(SOCKET_EVENTS.CALL_MERGE)
+  mergeCall(
+    @ConnectedSocket() client: AuthedSocket,
+    @MessageBody() body: { callId?: string; userId?: string },
+  ) {
+    if (!client.userId) return { ok: false };
+    const room = this.calls.get((body?.callId || "").slice(0, 80));
+    const peerId = (body?.userId || "").slice(0, 80);
+    if (!room || !peerId || peerId === client.userId || !this.calls.inCall(room, client.userId)) return { ok: false };
+    const peerCall = this.calls.busy(peerId);
+    if (!peerCall || !this.calls.inCall(peerCall, client.userId)) return { ok: false };
+    if (!room.invitedIds.includes(peerId)) room.invitedIds.push(peerId);
+    if (!room.joinedIds.includes(peerId)) room.joinedIds.push(peerId);
+    this.calls.touch(room);
+    const peers = this.calls.others(room.callId, peerId);
+    this.emitToUser(peerId, SOCKET_EVENTS.CALL_MERGE, { callId: room.callId, userIds: peers, video: Boolean(room.video) }, false);
+    for (const id of this.calls.others(room.callId, client.userId)) {
+      if (id === peerId) continue;
+      this.emitToUser(id, SOCKET_EVENTS.CALL_MERGE, { callId: room.callId, userId: peerId, video: Boolean(room.video) }, false);
+    }
+    this.logger.log(`call merge room=${room.callId} peer=${peerId} by=${client.userId}`);
+    return { ok: true };
   }
 
   @SubscribeMessage(SOCKET_EVENTS.ACCEPT_CALL)
@@ -1285,7 +1319,12 @@ export class RealtimeGateway implements OnGatewayConnection, OnGatewayDisconnect
   private flushRingingCalls(client: AuthedSocket) {
     if (!client.userId || !client.connected) return;
     const call = this.calls.busy(client.userId);
-    if (!call || call.calleeId !== client.userId || call.accepted) return;
+    if (!call) return;
+    const side = this.calls.sideWait(client.userId, call.callId);
+    if (side && side.calleeId === client.userId) {
+      client.emit(SOCKET_EVENTS.CALL_WAITING, this.waitingPayload(side));
+    }
+    if (call.accepted || call.callerId === client.userId || call.calleeId !== client.userId) return;
     client.emit(SOCKET_EVENTS.INCOMING_CALL, {
       callId: call.callId,
       callerName: call.callerName,
@@ -1303,6 +1342,27 @@ export class RealtimeGateway implements OnGatewayConnection, OnGatewayDisconnect
       },
     });
     this.logger.log(`call ringing sync user=${client.userId} id=${call.callId}`);
+  }
+
+  private waitingPayload(call: LiveCall) {
+    return {
+      callId: call.callId,
+      callerName: call.callerName,
+      callerPhone: call.callerPhone,
+      video: Boolean(call.video),
+      channelId: call.channelId || null,
+      groupId: call.channelId || null,
+      groupName: call.groupName || null,
+      group: Boolean(call.channelId),
+      callerId: call.callerId,
+      caller: {
+        id: call.callerId,
+        name: call.callerName,
+        phone: call.callerPhone,
+        avatarUrl: call.callerAvatar,
+        gender: call.callerGender,
+      },
+    };
   }
 
   private incomingBody(
@@ -1421,6 +1481,9 @@ export class RealtimeGateway implements OnGatewayConnection, OnGatewayDisconnect
         this.emitToUser(userId, SOCKET_EVENTS.REJECT_CALL, { callId: call.callId, reason }, false);
       }
       void this.push.notifyCallEnded(userId, call.callId, reason);
+    }
+    for (const userId of targets) {
+      this.emitToUser(userId, SOCKET_EVENTS.CALL_WAIT_END, { callId: call.callId, reason }, false);
     }
   }
 
