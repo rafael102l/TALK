@@ -2452,11 +2452,13 @@ export class TransmissionsService {
           OR: [{ kind: { in: ["text", "voice"] } }, { originalAudioUrl: "" }],
         },
       },
-      select: { transmission: { select: { senderId: true } } },
+      select: { transmission: { select: { senderId: true, channelId: true, channel: { select: { type: true } } } } },
     });
     const byPeer: Record<string, number> = {};
     for (const row of rows) {
-      const id = row.transmission.senderId;
+      const tx = row.transmission;
+      const id = isGroupType(tx.channel?.type) ? tx.channelId : tx.senderId;
+      if (!id) continue;
       byPeer[id] = (byPeer[id] || 0) + 1;
     }
     return { total: rows.length, byPeer };
@@ -2656,37 +2658,45 @@ export class TransmissionsService {
         this.logger.warn(`chat purge after played ${transmissionId}: ${(error as Error).message}`);
       });
     }
+    if (row.transmission.kind === "walkie") {
+      void this.releaseChatMedia(user, transmissionId).catch((error) => {
+        this.logger.warn(`walkie release after played ${transmissionId}: ${(error as Error).message}`);
+      });
+    }
     return { ok: true };
   }
 
-  async releaseAfterFullDownload(fileName: string) {
-    const name = (fileName || "").split("/").pop() || "";
-    if (!name) return;
-    const rows = await this.prisma.transmission.findMany({
-      where: {
-        kind: { in: ["image", "video"] },
-        originalAudioUrl: { contains: name },
-      },
-      include: { targets: true },
-      take: 8,
-    });
-    for (const tx of rows) {
-      if (tx.targets.length > 1) continue;
-      await this.releaseFileIfUnused(tx.id, tx.originalAudioUrl);
-    }
-  }
-
+  /** Drop the server file once every recipient has saved it, or every walkie listener has heard it. The chat row stays. */
   async releaseChatMedia(user: User, transmissionId: string) {
     if (!transmissionId) return { ok: true };
     const tx = await this.prisma.transmission.findUnique({
       where: { id: transmissionId },
-      include: { targets: true },
+      include: { targets: true, renders: true },
     });
     if (!tx) return { ok: true };
-    if (tx.kind !== "image" && tx.kind !== "video") return { ok: true };
+    const kind = tx.kind;
+    if (kind !== "image" && kind !== "video" && kind !== "file" && kind !== "walkie") return { ok: true };
     const allowed = tx.senderId === user.id || tx.targets.some((row) => row.userId === user.id);
     if (!allowed) throw new ForbiddenException();
-    if (tx.targets.length > 1) return { ok: true };
+    if (kind === "walkie") {
+      if (!tx.targets.length || tx.targets.some((row) => !row.playedAt)) return { ok: true };
+      await this.storage.remove(tx.originalAudioUrl);
+      for (const render of tx.renders) await this.storage.remove(render.audioUrl);
+      return { ok: true };
+    }
+    await this.prisma.$executeRaw`
+      UPDATE "TransmissionTarget"
+      SET "fetchedAt" = CURRENT_TIMESTAMP
+      WHERE "transmissionId" = ${tx.id} AND "userId" = ${user.id} AND "fetchedAt" IS NULL
+    `;
+    const rows = await this.prisma.$queryRaw<{ targets: number; pending: number }[]>`
+      SELECT COUNT(*)::int AS targets,
+             COUNT(*) FILTER (WHERE "fetchedAt" IS NULL)::int AS pending
+      FROM "TransmissionTarget"
+      WHERE "transmissionId" = ${tx.id}
+    `;
+    const stats = rows[0];
+    if (!stats || Number(stats.targets) < 1 || Number(stats.pending) > 0) return { ok: true };
     await this.releaseFileIfUnused(tx.id, tx.originalAudioUrl);
     return { ok: true };
   }
@@ -2697,7 +2707,7 @@ export class TransmissionsService {
     const still = await this.prisma.transmission.count({
       where: {
         id: { not: transmissionId },
-        kind: { in: ["image", "video"] },
+        kind: { in: ["image", "video", "file"] },
         originalAudioUrl: name ? { contains: name } : path,
       },
     });
@@ -2968,7 +2978,7 @@ function extFrom(file: Express.Multer.File) {
 }
 
 function isDiskMedia(kind?: string | null, url?: string | null) {
-  if (kind === "image" || kind === "video") return true;
+  if (kind === "image" || kind === "video" || kind === "file") return true;
   return Boolean(url && url.includes("/media/chat/"));
 }
 

@@ -119,7 +119,7 @@ export class TtlPurgeService implements OnModuleInit, OnModuleDestroy {
     await this.run({ dryRun: true });
   }
 
-  /** Hourly job. Chat photos/videos always expire after 24h; walkie TTL stays behind MEDIA_TTL_PURGE_ENABLED. */
+  /** Hourly safety net for media nobody saved or heard. A file the last recipient already finished is not held for this timer. */
   async tick(): Promise<TtlPurgeRunResult> {
     void this.expireChatMedia().catch((error: Error) => {
       this.log.warn(`chat media 24h expire: ${error.message}`);
@@ -136,30 +136,39 @@ export class TtlPurgeService implements OnModuleInit, OnModuleDestroy {
     return this.run({ dryRun: ttlPurgeDryRun() });
   }
 
+  /** Photos, videos, and files older than 24h that no recipient has saved. */
   private async expireChatMedia() {
     const cutoff = new Date(Date.now() - 24 * 60 * 60 * 1000);
-    const rows = await this.prisma.transmission.findMany({
-      where: {
-        kind: { in: ["image", "video"] },
-        createdAt: { lt: cutoff },
-        originalAudioUrl: { not: "" },
-      },
-      select: { originalAudioUrl: true },
-      take: 80,
-    });
+    const rows = await this.prisma.$queryRaw<{ originalAudioUrl: string }[]>`
+      SELECT t."originalAudioUrl"
+      FROM "Transmission" t
+      WHERE t."kind" IN ('image', 'video', 'file')
+        AND t."createdAt" < ${cutoff}
+        AND t."originalAudioUrl" <> ''
+        AND NOT EXISTS (
+          SELECT 1 FROM "TransmissionTarget" g
+          WHERE g."transmissionId" = t."id" AND g."fetchedAt" IS NOT NULL
+        )
+      LIMIT 80
+    `;
     const seen = new Set<string>();
     for (const row of rows) {
       const path = row.originalAudioUrl;
       if (!path || seen.has(path)) continue;
       seen.add(path);
-      const stillLive = await this.prisma.transmission.count({
-        where: {
-          kind: { in: ["image", "video"] },
-          originalAudioUrl: path,
-          createdAt: { gte: cutoff },
-        },
-      });
-      if (stillLive) continue;
+      const still = await this.prisma.$queryRaw<{ n: number }[]>`
+        SELECT COUNT(*)::int AS n
+        FROM "Transmission" t
+        WHERE t."originalAudioUrl" = ${path}
+          AND (
+            t."createdAt" >= ${cutoff}
+            OR EXISTS (
+              SELECT 1 FROM "TransmissionTarget" g
+              WHERE g."transmissionId" = t."id" AND g."fetchedAt" IS NOT NULL
+            )
+          )
+      `;
+      if (Number(still[0]?.n) > 0) continue;
       await this.storage.remove(path);
     }
   }
@@ -247,6 +256,15 @@ export class TtlPurgeService implements OnModuleInit, OnModuleDestroy {
         skippedReplay += 1;
         continue;
       }
+      if (row.kind === "image" || row.kind === "video" || row.kind === "file") continue;
+      if (row.kind === "walkie") {
+        if (row.targets.some((target) => target.playedAt)) {
+          skippedIncompleteAck += 1;
+          continue;
+        }
+        due.push(row);
+        continue;
+      }
       const lastAck = this.lastAckAt(row.targets);
       if (!lastAck || lastAck > ackCutoff) {
         skippedIncompleteAck += 1;
@@ -258,7 +276,7 @@ export class TtlPurgeService implements OnModuleInit, OnModuleDestroy {
     const ids: string[] = [];
     let filesRemoved = 0;
     for (const row of due) {
-      if (row.kind === "image" || row.kind === "video") continue;
+      if (row.kind === "image" || row.kind === "video" || row.kind === "file") continue;
       const files = this.mediaPaths(row.originalAudioUrl, row.renders);
       if (!files.length) continue;
       ids.push(row.id);
