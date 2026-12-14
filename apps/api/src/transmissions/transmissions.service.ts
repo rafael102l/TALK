@@ -2449,7 +2449,7 @@ export class TransmissionsService {
         transmission: {
           senderId: { not: user.id },
           status: "READY",
-          OR: [{ kind: { in: ["text", "voice"] } }, { originalAudioUrl: "" }],
+          kind: { in: ["text", "voice", "image", "video", "file"] },
         },
       },
       select: { transmission: { select: { senderId: true, channelId: true, channel: { select: { type: true } } } } },
