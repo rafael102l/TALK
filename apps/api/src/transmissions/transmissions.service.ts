@@ -2471,8 +2471,8 @@ export class TransmissionsService {
         userId: user.id,
         playedAt: null,
         transmission: {
-          senderId: peerId,
-          kind: { in: ["text", "voice", "image", "video"] },
+          kind: { in: ["text", "voice", "image", "video", "file"] },
+          OR: [{ senderId: peerId }, { channelId: peerId }],
         },
       },
       select: { id: true, transmissionId: true, deliveredAt: true },
