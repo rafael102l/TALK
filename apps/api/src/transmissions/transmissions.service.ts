@@ -38,6 +38,7 @@ import { FirebaseRtdbService } from "../firebase/firebase-rtdb.service";
 import { StorageService } from "../storage/storage.service";
 import { toPublicUser } from "../users/user.mapper";
 import { notifyChrome } from "../i18n/notifyChrome";
+import { containVoicePieces, extractVideoAudio, hearAlignedVoice, mixVoiceTimeline, muxVideoKeepPicture, type VoiceAlign } from "../ai/voice-align";
 
 function normalizeClientLocalId(value?: string | null) {
   const id = typeof value === "string" ? value.trim() : "";
@@ -178,7 +179,7 @@ export class TransmissionsService {
       ? Promise.resolve({ text: "", lang: speakerLang })
       : hasHint
         ? Promise.resolve({ text: hint, lang: detectLang(hint) || speakerLang })
-        : this.stt.transcribeBytes(file.buffer, speakerLang || "", mime, ext);
+        : this.hearCrossVoice(file.buffer, ext, mime, speakerLang || "");
     if (sameLanguage) {
       this.logger.log(`Same language ${speakerLang} — original audio pass-through (no STT)`);
     }
@@ -491,7 +492,22 @@ export class TransmissionsService {
     const mediaUrl = this.storage.publicUrl(saved);
     const quoted = decodeReply(packed);
     const readyAt = Date.now();
+    const speakNorm = String(sender.speakLang || sender.listenLang || "")
+      .trim()
+      .slice(0, 2)
+      .toLowerCase();
+    const crossVideo = kind === "video"
+      ? transmission.targets.filter((target) => {
+          const hear = String(target.language || "")
+            .trim()
+            .slice(0, 2)
+            .toLowerCase();
+          return Boolean(speakNorm && hear && hear !== speakNorm);
+        })
+      : [];
+    const crossVideoIds = new Set(crossVideo.map((target) => target.userId));
     for (const target of transmission.targets) {
+      if (crossVideoIds.has(target.userId)) continue;
       const payload: TransmissionReadyPayload = {
         transmissionId: transmission.id,
         channelId: transmission.channelId,
@@ -546,6 +562,29 @@ export class TransmissionsService {
         },
       );
     }
+    if (crossVideo.length) {
+      void this.dubChatVideo({
+        transmissionId: transmission.id,
+        channelId: transmission.channelId,
+        videoPath: saved,
+        sender,
+        targets: crossVideo,
+        caption: quoted.text || "",
+        reply: quoted.reply,
+        durationMs: Number(transmission.durationMs) || 0,
+        readyAt,
+        viewOnce: Boolean(transmission.viewOnce),
+        clientLocalId: transmission.clientLocalId || null,
+        expiresAt: transmission.expiresAt?.toISOString() || null,
+        group: isGroupType("type" in channel ? channel.type : undefined),
+        mediaBytes,
+        preview,
+        hidePhoto,
+        voiceGender: sender.voiceGender === "female" || sender.voiceGender === "child" ? sender.voiceGender : "male",
+      }).catch((error: Error) => {
+        this.logger.warn(`Video dub failed ${transmission.id}: ${error.message}`);
+      });
+    }
     void Promise.all(
       (planned.silent ? [] : users).map(async (target) => {
         await this.contacts.ensureIncoming(target, sender);
@@ -554,6 +593,149 @@ export class TransmissionsService {
     );
     this.logger.log(`${kind.toUpperCase()} ${transmission.id} from=${sender.id} to=${targetIds.join(",")}`);
     return { id: transmission.id, status: "READY" as const, channelId: channel.id };
+  }
+
+  /**
+   * Cross-language video and video notes. The picture is copied. The soundtrack
+   * keeps the background, and a longer translation starts earlier so it ends
+   * with the picture. Failure sends the original file.
+   */
+  private async dubChatVideo(opts: {
+    transmissionId: string;
+    channelId: string;
+    videoPath: string;
+    sender: User;
+    targets: { id: string; userId: string; language: string }[];
+    caption: string;
+    reply?: { id?: string; name?: string; text?: string } | null;
+    durationMs: number;
+    readyAt: number;
+    viewOnce: boolean;
+    clientLocalId: string | null;
+    expiresAt: string | null;
+    group: boolean;
+    mediaBytes: number;
+    preview: string;
+    hidePhoto: Set<string>;
+    voiceGender: "male" | "female" | "child";
+  }) {
+    const senderPublic = toPublicUser(opts.sender);
+    const speak = String(opts.sender.speakLang || opts.sender.listenLang || "")
+      .trim()
+      .slice(0, 2)
+      .toLowerCase();
+    const originalUrl = this.storage.publicUrl(opts.videoPath);
+    const deliver = (rows: { id: string; userId: string; language: string }[], audioUrl: string, bytes: number) => {
+      for (const target of rows) {
+        const payload: TransmissionReadyPayload = {
+          transmissionId: opts.transmissionId,
+          channelId: opts.channelId,
+          senderId: opts.sender.id,
+          senderName: opts.sender.displayName || opts.sender.phoneE164,
+          language: target.language,
+          speakLang: speak,
+          mode: opts.sender.plan === "PLUS" ? "plus" : "free",
+          audioUrl,
+          originalText: opts.caption,
+          translatedText: opts.caption,
+          durationMs: opts.durationMs || null,
+          usedOriginalVoice: true,
+          replyToId: opts.reply?.id || null,
+          replyToName: opts.reply?.name || null,
+          replyToText: opts.reply?.text || null,
+          needsAccept: false,
+          live: false,
+          senderPhone: opts.sender.phoneE164,
+          senderAvatarUrl: opts.hidePhoto.has(target.userId) ? null : senderPublic.avatarUrl,
+          voiceGender: opts.voiceGender,
+          kind: "video",
+          viewOnce: opts.viewOnce,
+          clientLocalId: opts.clientLocalId,
+          releasedAt: opts.readyAt,
+          readyAt: opts.readyAt,
+          expiresAt: opts.expiresAt,
+          group: opts.group,
+          ...(bytes > 0 ? { mediaBytes: bytes } : {}),
+          ...(opts.preview ? { previewJpeg: opts.preview } : {}),
+        };
+        const reached = this.realtime.emitToUser(target.userId, SOCKET_EVENTS.TRANSMISSION_READY, payload);
+        this.logger.log(`Deliver video ${opts.transmissionId} -> ${target.userId} reached=${reached}`);
+        if (reached) void this.noteDelivered(target.id, opts.sender.id, opts.transmissionId, target.userId);
+        void this.push.notifyUsers(
+          [target.userId],
+          opts.sender.displayName?.trim() || opts.sender.phoneE164,
+          opts.viewOnce ? notifyChrome(target.language, "videoOnce") : notifyChrome(target.language, "video"),
+          {
+            type: "message",
+            transmissionId: opts.transmissionId,
+            channelId: opts.channelId,
+            kind: "video",
+            senderId: opts.sender.id,
+            senderName: opts.sender.displayName || "",
+            senderPhone: opts.sender.phoneE164,
+            senderAvatarUrl: opts.hidePhoto.has(target.userId) ? "" : senderPublic.avatarUrl || "",
+            audioUrl,
+            viewOnce: opts.viewOnce ? "1" : "0",
+            readyAt: String(opts.readyAt),
+          },
+        );
+      }
+    };
+    const groups = new Map<string, { id: string; userId: string; language: string }[]>();
+    for (const target of opts.targets) {
+      const list = groups.get(target.language) || [];
+      list.push(target);
+      groups.set(target.language, list);
+    }
+    let extracted: { audio: Buffer; durationMs: number } | null = null;
+    let align: VoiceAlign | null = null;
+    try {
+      extracted = await extractVideoAudio(this.storage.absolutePath(opts.videoPath));
+      if (extracted?.audio.length) {
+        align = await hearAlignedVoice(this.stt, extracted.audio, "m4a", "audio/mp4", speak);
+      }
+    } catch (error) {
+      this.logger.warn(`Video hear ${opts.transmissionId}: ${(error as Error).message}`);
+    }
+    const pictureMs = extracted?.durationMs || opts.durationMs;
+    if (!extracted?.audio.length || !align?.segments.length || pictureMs < 400) {
+      deliver(opts.targets, originalUrl, opts.mediaBytes);
+      return;
+    }
+    for (const [language, rows] of groups) {
+      try {
+        const hear = language.trim().slice(0, 2).toLowerCase();
+        const mixed = await this.placeVideoTranslation({
+          audio: extracted.audio,
+          durationMs: pictureMs,
+          align,
+          sourceLang: speak,
+          language: hear,
+          voiceGender: opts.voiceGender,
+          sender: opts.sender,
+        });
+        const video = mixed ? await muxVideoKeepPicture(this.storage.absolutePath(opts.videoPath), mixed.audio, pictureMs) : null;
+        if (!video?.length) {
+          deliver(rows, originalUrl, opts.mediaBytes);
+          continue;
+        }
+        const saved = await this.storage.save(video, "mp4", "renders");
+        await this.prisma.transmissionRender.upsert({
+          where: { transmissionId_language: { transmissionId: opts.transmissionId, language } },
+          create: {
+            transmissionId: opts.transmissionId,
+            language,
+            audioUrl: saved,
+            translatedText: opts.caption || null,
+          },
+          update: { audioUrl: saved, translatedText: opts.caption || null },
+        });
+        deliver(rows, this.storage.publicUrl(saved), video.length);
+      } catch (error) {
+        this.logger.warn(`Video dub ${opts.transmissionId} ${language}: ${(error as Error).message}`);
+        deliver(rows, originalUrl, opts.mediaBytes);
+      }
+    }
   }
 
   /** Same-language walkie: forward the clip over the socket now. Disk/history wait in the background. */
@@ -700,7 +882,7 @@ export class TransmissionsService {
         const audioUrl = await this.storage.save(file.buffer, extFrom(file), "audio");
         const sttEarly: Promise<SttResult> = sameLanguage
           ? Promise.resolve({ text: "", lang: speakerLang })
-          : this.stt.transcribeBytes(file.buffer, speakerLang || "", file.mimetype || "audio/mp4", extFrom(file));
+          : this.hearCrossVoice(file.buffer, extFrom(file), file.mimetype || "audio/mp4", speakerLang);
         const transmission = await this.prisma.transmission.create({
           data: {
             id: transmissionId,
@@ -1479,6 +1661,90 @@ export class TransmissionsService {
     return { id: transmission.id, status: "PROCESSING" as const, channelId: channel.id };
   }
 
+  /** Cross-language voice. A decoder failure falls back to the existing full-file hear. */
+  private hearCrossVoice(audio: Buffer, ext: string, mime: string, lang: string) {
+    return hearAlignedVoice(this.stt, audio, ext, mime, lang).then((align) => {
+      if (!align) return this.stt.transcribeBytes(audio, lang, mime, ext);
+      return { text: align.text, lang: align.lang || lang, voiceAlign: align };
+    });
+  }
+
+  /** Lay each translation into the original recording at the moment the words were said. */
+  private async placeVoiceTranslation(opts: {
+    originalPath: string;
+    align: VoiceAlign;
+    sourceLang: string;
+    language: string;
+    keepNames: string[];
+    voiceGender: "male" | "female" | "child";
+    sender: User;
+  }) {
+    const spoken: { startMs: number; endMs: number; tts: Buffer }[] = [];
+    const lines: string[] = [];
+    const cloned =
+      opts.sender.plan === "PLUS" && opts.sender.elevenVoiceId && !opts.sender.elevenVoiceId.startsWith("mock-")
+        ? opts.sender.elevenVoiceId
+        : null;
+    for (const segment of opts.align.segments) {
+      const translated = await this.translate.translate(
+        segment.text,
+        opts.sourceLang,
+        opts.language,
+        opts.keepNames,
+        false,
+      );
+      const line = (translated.text || "").trim();
+      if (!line) return null;
+      const bytes = await this.tts.speakBytes(line, opts.language, cloned, opts.voiceGender, {
+        allowEleven: true,
+        preferEleven: true,
+        timeoutMs: 8000,
+      });
+      if (!bytes?.length) return null;
+      spoken.push({ startMs: segment.startMs, endMs: segment.endMs, tts: bytes });
+      lines.push(line);
+    }
+    const original = await readFile(opts.originalPath).catch(() => null);
+    if (!original?.length) return null;
+    const ext = opts.originalPath.split(".").pop() || "m4a";
+    const mixed = await mixVoiceTimeline(original, ext, opts.align.totalMs, spoken);
+    if (!mixed?.audio.length) return null;
+    const path = await this.storage.save(mixed.audio, "m4a", "renders");
+    return { path, text: lines.join(" "), durationMs: mixed.durationMs, audio: mixed.audio };
+  }
+
+  /** Video soundtrack only. The picture length is fixed; a long line starts earlier. */
+  private async placeVideoTranslation(opts: {
+    audio: Buffer;
+    durationMs: number;
+    align: VoiceAlign;
+    sourceLang: string;
+    language: string;
+    voiceGender: "male" | "female" | "child";
+    sender: User;
+  }) {
+    const spoken: { startMs: number; endMs: number; tts: Buffer }[] = [];
+    const cloned =
+      opts.sender.plan === "PLUS" && opts.sender.elevenVoiceId && !opts.sender.elevenVoiceId.startsWith("mock-")
+        ? opts.sender.elevenVoiceId
+        : null;
+    for (const segment of opts.align.segments) {
+      const translated = await this.translate.translate(segment.text, opts.sourceLang, opts.language, [], false);
+      const line = (translated.text || "").trim();
+      if (!line) return null;
+      const bytes = await this.tts.speakBytes(line, opts.language, cloned, opts.voiceGender, {
+        allowEleven: true,
+        preferEleven: true,
+        timeoutMs: 8000,
+      });
+      if (!bytes?.length) return null;
+      spoken.push({ startMs: segment.startMs, endMs: segment.endMs, tts: bytes });
+    }
+    const fitted = await containVoicePieces(spoken, opts.durationMs);
+    if (!fitted?.length) return null;
+    return mixVoiceTimeline(opts.audio, "m4a", opts.durationMs, fitted, { contain: true });
+  }
+
   private async finish(
     transmission: {
       id: string;
@@ -1519,12 +1785,15 @@ export class TransmissionsService {
       const speakerLang = sender.speakLang || sender.listenLang;
       const sttMark = Date.now();
       let sttMs = 0;
+      let voiceAlign: VoiceAlign | undefined;
       const [sttResult, incomingRows, people, senderOnline] = await Promise.all([
         sttP
           .then((result) => {
             sttMs = Date.now() - sttMark;
-            const text = result.text || transmission.originalText || "";
-            const lang = result.lang || detectLang(text) || speakerLang;
+            const aligned = (result as SttResult & { voiceAlign?: VoiceAlign }).voiceAlign;
+            if (aligned && delivery === "voice") voiceAlign = aligned;
+            const text = voiceAlign ? voiceAlign.text : result.text || transmission.originalText || "";
+            const lang = result.lang || voiceAlign?.lang || detectLang(text) || speakerLang;
             return { text, lang };
           })
           .catch(() => {
@@ -1576,7 +1845,7 @@ export class TransmissionsService {
       };
       const quoted = decodeReply(transmission.originalText || "");
       let originalText = textOnly
-        ? usableSpeech(quoted.text) || quoted.text.trim() || usableSpeech(sttResult.text) || sttResult.text.trim()
+        ? quoted.text.trim() || usableSpeech(sttResult.text) || sttResult.text.trim()
         : usableSpeech(sttResult.text);
       if (!textOnly && originalText && isStutterGarbage(originalText)) {
         originalText = "";
@@ -1638,7 +1907,7 @@ export class TransmissionsService {
         }
       };
 
-      if (!textOnly && !originalText && !opts.sameLanguage) await retranscribeOnce();
+      if (!textOnly && !originalText && !opts.sameLanguage && !voiceAlign) await retranscribeOnce();
 
       const needTranslate = [
         ...new Set(
@@ -1672,6 +1941,7 @@ export class TransmissionsService {
       const voiceGender =
         sender.voiceGender === "female" || sender.voiceGender === "child" ? sender.voiceGender : "male";
       const ttsByLang: Record<string, string | null> = {};
+      const voiceDurationByLang: Record<string, number> = {};
       // Text: only translate for listeners whose profile language differs from the sender's.
       const langsToFill = textOnly
         ? [
@@ -1741,7 +2011,7 @@ export class TransmissionsService {
             : voiceOriginalOnly
               ? null
               : byLang[target.language] || (textOnly ? originalText : ""),
-          durationMs: textOnly ? null : transmission.durationMs,
+          durationMs: textOnly ? null : voiceDurationByLang[target.language] || transmission.durationMs,
           usedOriginalVoice,
           replyToId: quoted.reply?.id || null,
           replyToName: quoted.reply?.name || null,
@@ -1833,6 +2103,27 @@ export class TransmissionsService {
                   .filter(Boolean),
               ),
             ];
+            if (delivery === "voice" && voiceAlign?.segments.length) {
+              const placed = await this.placeVoiceTranslation({
+                originalPath: this.storage.absolutePath(transmission.originalAudioUrl),
+                align: voiceAlign,
+                sourceLang,
+                language,
+                keepNames,
+                voiceGender,
+                sender,
+              });
+              if (placed) {
+                byLang[language] = placed.text;
+                ttsByLang[language] = placed.path;
+                voiceDurationByLang[language] = placed.durationMs;
+                if (placed.audio.length <= 900_000) ttsB64ByLang[language] = placed.audio.toString("base64");
+              } else {
+                byLang[language] = "";
+                ttsByLang[language] = null;
+              }
+              return;
+            }
             const translated = await this.translate.translate(
               originalText,
               sourceLang,
@@ -2070,7 +2361,7 @@ export class TransmissionsService {
               speakLang: sourceLang,
               mode: plus ? "plus" : "free",
               createdAt,
-              durationMs: textOnly ? null : transmission.durationMs,
+              durationMs: textOnly ? null : voiceDurationByLang[target.language] || transmission.durationMs,
               kind: delivery,
               viewOnce: Boolean(transmission.viewOnce),
             },
@@ -2199,9 +2490,11 @@ export class TransmissionsService {
       const langRender = tx.renders.find((r) => r.language === listenLang) ?? tx.renders[0];
       // Walkie replies: play in the listener's language (TTS) when languages differ.
       const audioUrl =
-        kind === "walkie" && !sameLang
-          ? publicMedia(this.storage, langRender?.audioUrl)
-          : publicMedia(this.storage, sameLang ? tx.originalAudioUrl : langRender?.audioUrl || tx.originalAudioUrl);
+        kind === "video"
+          ? publicMedia(this.storage, langRender?.audioUrl || tx.originalAudioUrl)
+          : kind === "walkie" && !sameLang
+            ? publicMedia(this.storage, langRender?.audioUrl)
+            : publicMedia(this.storage, sameLang ? tx.originalAudioUrl : langRender?.audioUrl || tx.originalAudioUrl);
       items.push({
         id: tx.id,
         senderName: tx.sender.displayName || tx.sender.phoneE164,

@@ -1,0 +1,594 @@
+import { execFile } from "child_process";
+import { createRequire } from "module";
+import { mkdtemp, readFile, rm, writeFile } from "fs/promises";
+import { tmpdir } from "os";
+import { join } from "path";
+import { promisify } from "util";
+import { speechSpans } from "./speech-span";
+import { usableSpeech, type SttService } from "./stt.service";
+
+const exec = promisify(execFile);
+const require = createRequire(__filename);
+
+export type VoiceSegment = { startMs: number; endMs: number; text: string };
+
+export type VoiceAlign = {
+  text: string;
+  lang: string;
+  totalMs: number;
+  segments: VoiceSegment[];
+};
+
+function ffmpegBin() {
+  try {
+    const bin = require("ffmpeg-static") as string | null;
+    if (bin) return bin;
+  } catch {
+    /* system ffmpeg */
+  }
+  return "ffmpeg";
+}
+
+async function withTemp<T>(ext: string, audio: Buffer, run: (dir: string, input: string) => Promise<T>) {
+  const dir = await mkdtemp(join(tmpdir(), "talk-voice-"));
+  const input = join(dir, `in.${ext.replace(/[^a-z0-9]/gi, "") || "m4a"}`);
+  try {
+    await writeFile(input, audio);
+    return await run(dir, input);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+async function decodePcm(audio: Buffer, ext: string) {
+  return withTemp(ext, audio, async (dir, input) => {
+    const pcmPath = join(dir, "pcm.s16le");
+    await exec(
+      ffmpegBin(),
+      ["-hide_banner", "-loglevel", "error", "-y", "-i", input, "-ac", "1", "-ar", "16000", "-f", "s16le", pcmPath],
+      { timeout: 20000 },
+    );
+    const pcm = await readFile(pcmPath);
+    const aligned = Buffer.from(pcm);
+    const samples = new Int16Array(aligned.buffer, aligned.byteOffset, Math.floor(aligned.length / 2));
+    return { samples, totalMs: Math.round((samples.length / 16000) * 1000) };
+  }).catch(() => null);
+}
+
+async function cutWav(audio: Buffer, ext: string, startMs: number, endMs: number) {
+  const start = Math.max(0, startMs) / 1000;
+  const dur = Math.max(0.12, (endMs - startMs) / 1000);
+  return withTemp(ext, audio, async (dir, input) => {
+    const out = join(dir, "cut.wav");
+    await exec(
+      ffmpegBin(),
+      ["-hide_banner", "-loglevel", "error", "-y", "-ss", start.toFixed(3), "-t", dur.toFixed(3), "-i", input, "-ac", "1", "-ar", "16000", out],
+      { timeout: 15000 },
+    );
+    return readFile(out);
+  }).catch(() => null);
+}
+
+/** Cross-language voice only. null means the decoder failed and the caller keeps the old hear path. */
+export async function hearAlignedVoice(
+  stt: Pick<SttService, "transcribeBytes">,
+  audio: Buffer,
+  ext: string,
+  mime: string,
+  lang: string,
+): Promise<VoiceAlign | null> {
+  void mime;
+  const decoded = await decodePcm(audio, ext);
+  if (!decoded) return null;
+  const spans = speechSpans(decoded.samples, 16000);
+  const segments: VoiceSegment[] = [];
+  let cutFailed = false;
+  for (const span of spans) {
+    const clip = await cutWav(audio, ext, Math.max(0, span.startMs - 80), span.endMs + 120);
+    if (!clip) {
+      cutFailed = true;
+      continue;
+    }
+    const heard = await stt.transcribeBytes(clip, lang, "audio/wav", "wav", [], { allowWhisper: false }).catch(() => ({
+      text: "",
+      lang: "",
+    }));
+    const text = usableSpeech(heard.text);
+    if (!text) continue;
+    segments.push({ startMs: span.startMs, endMs: span.endMs, text });
+  }
+  if (spans.length && !segments.length && cutFailed) return null;
+  return {
+    text: segments.map((segment) => segment.text).join(" "),
+    lang,
+    totalMs: decoded.totalMs,
+    segments,
+  };
+}
+
+type RnnModule = {
+  HEAPF32: Float32Array;
+  _malloc: (bytes: number) => number;
+  _free: (ptr: number) => void;
+  _rnnoise_create: (model: number) => number;
+  _rnnoise_destroy: (state: number) => void;
+  _rnnoise_process_frame: (state: number, outPtr: number, inPtr: number) => number;
+};
+
+let rnnModule: Promise<RnnModule> | null = null;
+let rnnChain: Promise<unknown> = Promise.resolve();
+
+function withRnnoise<T>(job: () => Promise<T>) {
+  const run = rnnChain.then(job, job);
+  rnnChain = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  return run;
+}
+
+function loadRnnoise() {
+  if (!rnnModule) {
+    const importer = new Function(
+      "return import('@jitsi/rnnoise-wasm/dist/rnnoise-sync.js')",
+    ) as () => Promise<{ default: () => Promise<RnnModule> }>;
+    rnnModule = importer().then((loaded) => loaded.default());
+  }
+  return rnnModule;
+}
+
+/** Pull the voice out of the mic mix so street, music, and room stay in the bed. */
+async function backgroundBed(samples: Float32Array) {
+  return withRnnoise(() => pullSpeech(samples));
+}
+
+async function pullSpeech(samples: Float32Array) {
+  const mod = await loadRnnoise();
+  const frame = 480;
+  const state = mod._rnnoise_create(0);
+  const ptr = mod._malloc(frame * 4);
+  const speech = new Float32Array(samples.length);
+  try {
+    const heapIndex = ptr >> 2;
+    for (let i = 0; i + frame <= samples.length; i += frame) {
+      const inputHeap = mod.HEAPF32;
+      for (let n = 0; n < frame; n++) inputHeap[heapIndex + n] = samples[i + n] * 32768;
+      mod._rnnoise_process_frame(state, ptr, ptr);
+      const outputHeap = mod.HEAPF32;
+      for (let n = 0; n < frame; n++) speech[i + n] = outputHeap[heapIndex + n] / 32768;
+    }
+  } finally {
+    mod._free(ptr);
+    mod._rnnoise_destroy(state);
+  }
+  return subtractSpeech(samples, speech);
+}
+
+function subtractSpeech(original: Float32Array, speech: Float32Array) {
+  const n = original.length;
+  const fftSize = 1024;
+  const hop = 256;
+  const window = new Float32Array(fftSize);
+  for (let i = 0; i < fftSize; i++) window[i] = 0.5 * (1 - Math.cos((2 * Math.PI * i) / fftSize));
+  const out = new Float32Array(n);
+  const weight = new Float32Array(n);
+  const reX = new Float32Array(fftSize);
+  const imX = new Float32Array(fftSize);
+  const reS = new Float32Array(fftSize);
+  const imS = new Float32Array(fftSize);
+  for (let pos = 0; pos + fftSize <= n; pos += hop) {
+    for (let i = 0; i < fftSize; i++) {
+      reX[i] = original[pos + i] * window[i];
+      imX[i] = 0;
+      reS[i] = speech[pos + i] * window[i];
+      imS[i] = 0;
+    }
+    fft(reX, imX, false);
+    fft(reS, imS, false);
+    for (let i = 0; i < fftSize; i++) {
+      const magX = Math.hypot(reX[i], imX[i]);
+      const magS = Math.hypot(reS[i], imS[i]);
+      const voiced = magX <= 1e-8 ? 0 : Math.min(1, magS / magX);
+      const gain = 1 - voiced * 0.94;
+      reX[i] *= gain;
+      imX[i] *= gain;
+    }
+    fft(reX, imX, true);
+    for (let i = 0; i < fftSize; i++) {
+      out[pos + i] += reX[i] * window[i];
+      weight[pos + i] += window[i] * window[i];
+    }
+  }
+  for (let i = 0; i < n; i++) {
+    if (weight[i] > 1e-6) out[i] /= weight[i];
+    else out[i] = original[i];
+  }
+  return out;
+}
+
+function fft(re: Float32Array, im: Float32Array, inverse: boolean) {
+  const n = re.length;
+  for (let i = 1, j = 0; i < n; i++) {
+    let bit = n >> 1;
+    for (; j & bit; bit >>= 1) j ^= bit;
+    j ^= bit;
+    if (i < j) {
+      const tr = re[i];
+      re[i] = re[j];
+      re[j] = tr;
+      const ti = im[i];
+      im[i] = im[j];
+      im[j] = ti;
+    }
+  }
+  for (let len = 2; len <= n; len <<= 1) {
+    const ang = ((2 * Math.PI) / len) * (inverse ? 1 : -1);
+    const wlenRe = Math.cos(ang);
+    const wlenIm = Math.sin(ang);
+    for (let i = 0; i < n; i += len) {
+      let wRe = 1;
+      let wIm = 0;
+      const half = len >> 1;
+      for (let j = 0; j < half; j++) {
+        const uRe = re[i + j];
+        const uIm = im[i + j];
+        const vRe = re[i + j + half] * wRe - im[i + j + half] * wIm;
+        const vIm = re[i + j + half] * wIm + im[i + j + half] * wRe;
+        re[i + j] = uRe + vRe;
+        im[i + j] = uIm + vIm;
+        re[i + j + half] = uRe - vRe;
+        im[i + j + half] = uIm - vIm;
+        const nextRe = wRe * wlenRe - wIm * wlenIm;
+        wIm = wRe * wlenIm + wIm * wlenRe;
+        wRe = nextRe;
+      }
+    }
+  }
+  if (inverse) {
+    for (let i = 0; i < n; i++) {
+      re[i] /= n;
+      im[i] /= n;
+    }
+  }
+}
+
+function rms(samples: Float32Array) {
+  if (!samples.length) return 0;
+  let sum = 0;
+  for (let i = 0; i < samples.length; i++) sum += samples[i] * samples[i];
+  return Math.sqrt(sum / samples.length);
+}
+
+/**
+ * The background keeps running. The translation is laid on top at the moment
+ * the words were said, and only the original voice is pulled down there.
+ * A longer translation extends the file past the end.
+ */
+export async function mixVoiceTimeline(
+  original: Buffer,
+  ext: string,
+  totalMs: number,
+  pieces: VoicePiece[],
+  opts?: { contain?: boolean },
+): Promise<{ audio: Buffer; durationMs: number } | null> {
+  if (!pieces.length || totalMs < 1) return null;
+  try {
+    const overlaid = await overlayVoiceTimeline(original, ext, pieces, Boolean(opts?.contain));
+    if (overlaid) return overlaid;
+  } catch {
+    /* the cut-and-place mix still delivers a translation */
+  }
+  if (opts?.contain) return null;
+  return concatVoiceTimeline(original, ext, totalMs, pieces);
+}
+
+type VoicePiece = { startMs: number; endMs: number; tts: Buffer; placeMs?: number };
+
+/**
+ * Keep a translation inside a video. The picture length stays.
+ * A longer line starts earlier so it ends with the picture. Speed-up is only
+ * when the line is longer than the whole video.
+ */
+export async function containVoicePieces(pieces: VoicePiece[], totalMs: number): Promise<VoicePiece[] | null> {
+  if (!pieces.length || totalMs < 400) return null;
+  const ordered = pieces
+    .map((piece, index) => ({ piece, index }))
+    .sort((a, b) => a.piece.startMs - b.piece.startMs || a.index - b.index);
+  const durations: number[] = [];
+  for (const row of ordered) {
+    const ms = await probeBufferMs(row.piece.tts, "mp3");
+    if (!ms) return null;
+    durations.push(ms);
+  }
+  let limit = totalMs;
+  const placed: VoicePiece[] = new Array(ordered.length);
+  for (let i = ordered.length - 1; i >= 0; i--) {
+    const piece = ordered[i].piece;
+    let tts = piece.tts;
+    let ms = durations[i];
+    let place = piece.startMs;
+    if (place + ms > limit) place = limit - ms;
+    if (place < 0) {
+      const slot = Math.max(400, limit);
+      const sped = await speedToFit(tts, ms, slot);
+      if (!sped) return null;
+      tts = sped.audio;
+      ms = sped.ms;
+      place = Math.max(0, limit - ms);
+    }
+    placed[i] = { startMs: piece.startMs, endMs: piece.endMs, placeMs: Math.max(0, Math.round(place)), tts };
+    limit = placed[i].placeMs ?? 0;
+  }
+  return ordered.map((row, index) => placed[index]);
+}
+
+async function probeBufferMs(audio: Buffer, ext: string) {
+  const dir = await mkdtemp(join(tmpdir(), "talk-probe-"));
+  try {
+    const file = join(dir, `in.${ext}`);
+    await writeFile(file, audio);
+    return await probeDurationMs(file);
+  } catch {
+    return 0;
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+async function speedToFit(audio: Buffer, fromMs: number, intoMs: number) {
+  let factor = fromMs / Math.max(400, intoMs);
+  if (factor <= 1.02) return { audio, ms: fromMs };
+  if (factor > 2) factor = 2;
+  const filters: string[] = [];
+  let left = factor;
+  while (left > 1.01) {
+    const step = Math.min(2, left);
+    filters.push(`atempo=${step.toFixed(3)}`);
+    left /= step;
+  }
+  const dir = await mkdtemp(join(tmpdir(), "talk-speed-"));
+  try {
+    const input = join(dir, "in.mp3");
+    const out = join(dir, "out.m4a");
+    await writeFile(input, audio);
+    await exec(
+      ffmpegBin(),
+      ["-hide_banner", "-loglevel", "error", "-y", "-i", input, "-filter:a", filters.join(","), "-c:a", "aac", "-b:a", "96k", out],
+      { timeout: 20000 },
+    );
+    const sped = await readFile(out);
+    const ms = await probeDurationMs(out);
+    if (!sped.length || !ms) return null;
+    return { audio: sped, ms };
+  } catch {
+    return null;
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+/** Audio track only. The picture bytes are not decoded. */
+export async function extractVideoAudio(videoPath: string) {
+  const durationMs = await probeDurationMs(videoPath);
+  const dir = await mkdtemp(join(tmpdir(), "talk-vid-"));
+  try {
+    const out = join(dir, "a.m4a");
+    await exec(
+      ffmpegBin(),
+      ["-hide_banner", "-loglevel", "error", "-y", "-i", videoPath, "-vn", "-ac", "1", "-c:a", "aac", "-b:a", "96k", out],
+      { timeout: 90000 },
+    );
+    const audio = await readFile(out);
+    if (!audio.length) return null;
+    return { audio, durationMs: durationMs || (await probeDurationMs(out)) };
+  } catch {
+    return null;
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+/** Put a new soundtrack on the video. The picture stream is copied. */
+export async function muxVideoKeepPicture(videoPath: string, audio: Buffer, durationMs: number) {
+  const dir = await mkdtemp(join(tmpdir(), "talk-mux-"));
+  try {
+    const audioPath = join(dir, "a.m4a");
+    const out = join(dir, "out.mp4");
+    await writeFile(audioPath, audio);
+    const seconds = Math.max(0.3, durationMs / 1000);
+    await exec(
+      ffmpegBin(),
+      [
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-i",
+        videoPath,
+        "-i",
+        audioPath,
+        "-map",
+        "0:v:0",
+        "-map",
+        "1:a:0",
+        "-c:v",
+        "copy",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "96k",
+        "-t",
+        seconds.toFixed(3),
+        "-movflags",
+        "+faststart",
+        out,
+      ],
+      { timeout: 90000 },
+    );
+    const video = await readFile(out);
+    return video.length ? video : null;
+  } catch {
+    return null;
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+async function overlayVoiceTimeline(
+  original: Buffer,
+  ext: string,
+  pieces: VoicePiece[],
+  contain = false,
+) {
+  const dir = await mkdtemp(join(tmpdir(), "talk-over-"));
+  try {
+    const safeExt = ext.replace(/[^a-z0-9]/gi, "") || "m4a";
+    const input = join(dir, `in.${safeExt}`);
+    const rawPath = join(dir, "in.f32");
+    await writeFile(input, original);
+    const raw = await decodeF32(input, rawPath);
+    if (raw.length < 4800) return null;
+    const cleaned = await backgroundBed(raw);
+    let bed = new Float32Array(raw);
+    const rate = 48000;
+    for (const piece of pieces) {
+      const a = Math.max(0, Math.min(bed.length, Math.round((piece.startMs * rate) / 1000)));
+      const b = Math.max(a, Math.min(bed.length, Math.round((piece.endMs * rate) / 1000)));
+      for (let i = a; i < b; i++) bed[i] = cleaned[i];
+    }
+    for (let p = 0; p < pieces.length; p++) {
+      const piece = pieces[p];
+      const ttsExt = piece.tts.length > 8 && piece.tts.subarray(4, 8).toString("ascii") === "ftyp" ? "m4a" : "mp3";
+      const ttsPath = join(dir, `tts${p}.${ttsExt}`);
+      const ttsPcm = join(dir, `tts${p}.f32`);
+      await writeFile(ttsPath, piece.tts);
+      const voice = await decodeF32(ttsPath, ttsPcm);
+      if (voice.length < 480) continue;
+      const a = Math.max(0, Math.min(raw.length, Math.round((piece.startMs * rate) / 1000)));
+      const b = Math.max(a, Math.min(raw.length, Math.round((piece.endMs * rate) / 1000)));
+      const spoken = raw.subarray(a, Math.max(b, a + 1));
+      const voiceRms = rms(voice);
+      const spokenRms = rms(spoken);
+      const scale = voiceRms > 1e-5 ? Math.min(2.2, Math.max(0.35, (spokenRms || 0.12) / voiceRms)) : 1;
+      const placeAt = piece.placeMs ?? piece.startMs;
+      let start = Math.max(0, Math.round((placeAt * rate) / 1000));
+      let voiceUse = voice;
+      if (contain) {
+        if (start >= bed.length) continue;
+        if (start + voiceUse.length > bed.length) voiceUse = voiceUse.subarray(0, bed.length - start);
+      } else if (start + voiceUse.length > bed.length) {
+        const grown = new Float32Array(start + voiceUse.length);
+        grown.set(bed);
+        bed = grown;
+      }
+      for (let i = 0; i < voiceUse.length; i++) bed[start + i] += voiceUse[i] * scale;
+    }
+    let peak = 0;
+    for (let i = 0; i < bed.length; i++) peak = Math.max(peak, Math.abs(bed[i]));
+    const gain = peak > 0.98 ? 0.98 / peak : 1;
+    const pcm = Buffer.alloc(bed.length * 2);
+    for (let i = 0; i < bed.length; i++) {
+      const sample = Math.max(-1, Math.min(1, bed[i] * gain));
+      pcm.writeInt16LE((sample * 32767) | 0, i * 2);
+    }
+    const pcmPath = join(dir, "mix.s16");
+    const out = join(dir, "out.m4a");
+    await writeFile(pcmPath, pcm);
+    await exec(
+      ffmpegBin(),
+      ["-hide_banner", "-loglevel", "error", "-y", "-f", "s16le", "-ar", "48000", "-ac", "1", "-i", pcmPath, "-c:a", "aac", "-b:a", "64k", out],
+      { timeout: 25000 },
+    );
+    const audio = await readFile(out);
+    const durationMs = await probeDurationMs(out);
+    return { audio, durationMs: durationMs || Math.round((bed.length / rate) * 1000) };
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+async function decodeF32(input: string, outPcm: string) {
+  await exec(
+    ffmpegBin(),
+    ["-hide_banner", "-loglevel", "error", "-y", "-i", input, "-f", "f32le", "-ac", "1", "-ar", "48000", outPcm],
+    { timeout: 20000 },
+  );
+  const buf = await readFile(outPcm);
+  const samples = new Float32Array(Math.floor(buf.length / 4));
+  for (let i = 0; i < samples.length; i++) samples[i] = buf.readFloatLE(i * 4);
+  return samples;
+}
+
+async function concatVoiceTimeline(
+  original: Buffer,
+  ext: string,
+  totalMs: number,
+  pieces: { startMs: number; endMs: number; tts: Buffer }[],
+): Promise<{ audio: Buffer; durationMs: number } | null> {
+  if (!pieces.length || totalMs < 1) return null;
+  const dir = await mkdtemp(join(tmpdir(), "talk-mix-"));
+  try {
+    const safeExt = ext.replace(/[^a-z0-9]/gi, "") || "m4a";
+    const input = join(dir, `in.${safeExt}`);
+    await writeFile(input, original);
+    const args = ["-hide_banner", "-loglevel", "error", "-y", "-i", input];
+    const filters: string[] = [];
+    const labels: string[] = [];
+    let cursor = 0;
+    let part = 0;
+    const pushOrig = (startMs: number, endMs: number) => {
+      if (endMs - startMs < 30) return;
+      const label = `o${part}`;
+      part += 1;
+      filters.push(
+        `[0:a]atrim=start=${(startMs / 1000).toFixed(3)}:end=${(endMs / 1000).toFixed(3)},asetpts=PTS-STARTPTS,aformat=sample_rates=16000:channel_layouts=mono[${label}]`,
+      );
+      labels.push(`[${label}]`);
+    };
+    for (let i = 0; i < pieces.length; i++) {
+      const piece = pieces[i];
+      if (piece.startMs > cursor) pushOrig(cursor, piece.startMs);
+      const ttsPath = join(dir, `tts${i}.mp3`);
+      await writeFile(ttsPath, piece.tts);
+      args.push("-i", ttsPath);
+      const label = `t${part}`;
+      part += 1;
+      filters.push(`[${i + 1}:a]asetpts=PTS-STARTPTS,aformat=sample_rates=16000:channel_layouts=mono[${label}]`);
+      labels.push(`[${label}]`);
+      cursor = Math.max(cursor, piece.endMs);
+    }
+    if (totalMs > cursor) pushOrig(cursor, totalMs);
+    if (!labels.length) return null;
+    const out = join(dir, "out.m4a");
+    if (labels.length === 1) {
+      filters[filters.length - 1] = filters[filters.length - 1].replace(/\[[^\]]+\]$/, "[out]");
+    } else {
+      filters.push(`${labels.join("")}concat=n=${labels.length}:v=0:a=1[out]`);
+    }
+    args.push("-filter_complex", filters.join(";"), "-map", "[out]", "-c:a", "aac", "-b:a", "64k", out);
+    await exec(ffmpegBin(), args, { timeout: 25000 });
+    const audio = await readFile(out);
+    const durationMs = await probeDurationMs(out);
+    return { audio, durationMs: durationMs || totalMs };
+  } catch {
+    return null;
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+async function probeDurationMs(file: string) {
+  try {
+    const { stderr } = await exec(ffmpegBin(), ["-hide_banner", "-i", file], { timeout: 8000 }).catch((error: { stderr?: string }) => ({
+      stderr: error.stderr || "",
+    }));
+    const match = /Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)/.exec(String(stderr || ""));
+    if (!match) return 0;
+    const hours = Number(match[1]);
+    const minutes = Number(match[2]);
+    const seconds = Number(match[3]);
+    return Math.round((hours * 3600 + minutes * 60 + seconds) * 1000);
+  } catch {
+    return 0;
+  }
+}

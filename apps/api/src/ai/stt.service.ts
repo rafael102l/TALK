@@ -85,6 +85,7 @@ export class SttService {
     mime: string,
     ext = "m4a",
     names: string[] = [],
+    opts?: { allowWhisper?: boolean },
   ): Promise<SttResult> {
     const started = Date.now();
     const hint = normLang(hintLang);
@@ -92,7 +93,7 @@ export class SttService {
     let raw = await this.viaGemini(audio, mime, ext, hint);
     let engine = raw.text ? "gemini" : "";
     let text = usableSpeech(raw.text);
-    if (!text) {
+    if (!text && opts?.allowWhisper !== false) {
       // Always pass the speaker profile language — empty lang makes Whisper paraphrase more.
       raw = await this.viaOpenAi(audio, ext, mime, 20000, hint);
       engine = raw.text ? "openai" : "none";
@@ -315,6 +316,7 @@ export class SttService {
       "Transcribe the COMPLETE utterance — do not cut words or stop mid-sentence.",
       "Keep the original language and its usual script. Do not translate.",
       "Do not add greetings, explanations, or words that were not said.",
+      "If nobody spoke — silence, noise, music, animals, breath, or only a groan — text must be an empty string.",
       hintName ? `Speaker language hint: ${hintName} (${hint}). Prefer this language's script.` : "",
       `language must be exactly one of: ${LANG_LIST}.`,
       'Return only JSON: {"text":"...","language":"xx"}',
@@ -538,10 +540,19 @@ export function isMeaninglessGibberish(text: string) {
   const t = (text || "").replace(/\s+/g, " ").trim();
   if (!t) return false;
   if (isStutterGarbage(t)) return true;
+  // ???  !!!  $#@  — nothing to translate. A mark must stay that mark.
+  if (!/\p{L}/u.test(t)) return true;
 
   const compact = t
     .replace(/[^\p{L}\p{N}]+/gu, "")
     .replace(/\s+/g, "");
+  const letters = t.replace(/[^\p{L}]/gu, "");
+  // Held key: ממממ, חחחחח, aaaa. Two-letter giggle with no spaces: חעחעחע, hahaha.
+  if (letters.length >= 2 && /^(.)\1+$/u.test(letters)) return true;
+  if (!/\s/.test(t) && letters.length >= 4 && letters.length % 2 === 0) {
+    const unit = letters.slice(0, 2);
+    if (unit[0] !== unit[1] && unit.repeat(letters.length / 2) === letters) return true;
+  }
   if (compact.length < 3) return false;
   // Pure repetition: AAAAAA / 111111 / שששששש
   if (/^(.)\1+$/u.test(compact)) return true;
