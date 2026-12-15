@@ -103,6 +103,13 @@ async function cutWav(audio: Buffer, ext: string, startMs: number, endMs: number
   }).catch(() => null);
 }
 
+/** Where the voice is, without a network call. Empty means the words were not located. */
+export async function speechWindows(audio: Buffer, ext: string) {
+  const decoded = await decodePcm(audio, ext);
+  if (!decoded) return [];
+  return speechSpans(decoded.samples, 16000);
+}
+
 /** Cross-language voice only. null means the decoder failed and the caller keeps the old hear path. */
 export async function hearAlignedVoice(
   stt: Pick<SttService, "transcribeBytes">,
@@ -172,11 +179,11 @@ function loadRnnoise() {
 }
 
 /** Pull the voice out of the mic mix so street, music, and room stay in the bed. */
-async function backgroundBed(samples: Float32Array) {
-  return withRnnoise(() => pullSpeech(samples));
+async function backgroundBed(samples: Float32Array, depth = 0.94) {
+  return withRnnoise(() => pullSpeech(samples, depth));
 }
 
-async function pullSpeech(samples: Float32Array) {
+async function pullSpeech(samples: Float32Array, depth = 0.94) {
   const mod = await loadRnnoise();
   const frame = 480;
   const state = mod._rnnoise_create(0);
@@ -195,10 +202,10 @@ async function pullSpeech(samples: Float32Array) {
     mod._free(ptr);
     mod._rnnoise_destroy(state);
   }
-  return subtractSpeech(samples, speech);
+  return subtractSpeech(samples, speech, depth);
 }
 
-function subtractSpeech(original: Float32Array, speech: Float32Array) {
+function subtractSpeech(original: Float32Array, speech: Float32Array, depth = 0.94) {
   const n = original.length;
   const fftSize = 1024;
   const hop = 256;
@@ -223,7 +230,7 @@ function subtractSpeech(original: Float32Array, speech: Float32Array) {
       const magX = Math.hypot(reX[i], imX[i]);
       const magS = Math.hypot(reS[i], imS[i]);
       const voiced = magX <= 1e-8 ? 0 : Math.min(1, magS / magX);
-      const gain = 1 - voiced * 0.94;
+      const gain = 1 - voiced * depth;
       reX[i] *= gain;
       imX[i] *= gain;
     }
@@ -515,7 +522,7 @@ async function overlayVoiceTimeline(
     await writeFile(input, original);
     const raw = await decodeF32(input, rawPath);
     if (raw.length < 4800) return null;
-    const cleaned = await backgroundBed(raw);
+    const cleaned = await backgroundBed(raw, contain ? 1 : 0.94);
     let bed = new Float32Array(raw);
     const rate = 48000;
     for (const piece of pieces) {
@@ -543,6 +550,8 @@ async function overlayVoiceTimeline(
       if (contain) {
         if (start >= bed.length) continue;
         if (start + voiceUse.length > bed.length) voiceUse = voiceUse.subarray(0, bed.length - start);
+        const cover = Math.min(bed.length, start + voiceUse.length);
+        for (let i = start; i < cover; i++) bed[i] = cleaned[i];
       } else if (start + voiceUse.length > bed.length) {
         const grown = new Float32Array(start + voiceUse.length);
         grown.set(bed);

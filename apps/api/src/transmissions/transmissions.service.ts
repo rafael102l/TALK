@@ -40,7 +40,7 @@ import { FirebaseRtdbService } from "../firebase/firebase-rtdb.service";
 import { StorageService } from "../storage/storage.service";
 import { toPublicUser } from "../users/user.mapper";
 import { notifyChrome } from "../i18n/notifyChrome";
-import { containVoicePieces, extractVideoAudio, hearAlignedVoice, mixVoiceTimeline, muxVideoKeepPicture, type VoiceAlign } from "../ai/voice-align";
+import { containVoicePieces, extractVideoAudio, hearAlignedVoice, mixVoiceTimeline, muxVideoKeepPicture, speechWindows, type VoiceAlign } from "../ai/voice-align";
 
 function normalizeClientLocalId(value?: string | null) {
   const id = typeof value === "string" ? value.trim() : "";
@@ -705,8 +705,8 @@ export class TransmissionsService {
     let extracted: { audio: Buffer; durationMs: number; ext: string } | null = null;
     let align: VoiceAlign | null = null;
     const videoFile = this.storage.absolutePath(opts.videoPath);
-    for (let attempt = 0; attempt < 3; attempt++) {
-      if (attempt) await pause(700 * attempt);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (attempt) await pause(400);
       if (!existsSync(videoFile)) {
         this.logger.warn(`Video file missing ${opts.transmissionId} ${videoFile} attempt=${attempt + 1}`);
         continue;
@@ -720,35 +720,23 @@ export class TransmissionsService {
       const ext = pulled.ext || "wav";
       const mime = ext === "wav" ? "audio/wav" : "audio/mp4";
       const picture = pulled.durationMs || opts.durationMs;
-      const [timed, heard] = await Promise.all([
-        hearAlignedVoice(this.stt, pulled.audio, ext, mime, speak).catch((error: Error) => {
-          this.logger.warn(`Video align ${opts.transmissionId}: ${error.message}`);
-          return null;
-        }),
-        this.stt.transcribeBytes(pulled.audio, speak, mime, ext).catch((error: Error) => {
-          this.logger.warn(`Video stt ${opts.transmissionId} attempt=${attempt + 1}: ${error.message}`);
-          return null;
-        }),
-      ]);
+      const heard = await this.stt.transcribeBytes(pulled.audio, speak, mime, ext).catch((error: Error) => {
+        this.logger.warn(`Video stt ${opts.transmissionId} attempt=${attempt + 1}: ${error.message}`);
+        return null;
+      });
       const text = usableSpeech(heard?.text || "");
       const whole = text && picture >= 400 && !isHallucination(text) && !isStutterGarbage(text) ? text : "";
-      if (whole) {
-        const joined = timed?.segments.length ? timed.segments.map((segment) => segment.text).join(" ") : "";
-        align =
-          timed?.segments.length && joined.length >= whole.length * 0.6
-            ? { ...timed, text: joined }
-            : {
-                text: whole,
-                lang: speak,
-                totalMs: picture,
-                segments: [{ startMs: 0, endMs: picture, text: whole }],
-              };
-        break;
-      }
-      if (timed?.segments.length) {
-        align = timed;
-        break;
-      }
+      if (!whole) continue;
+      const windows = await speechWindows(pulled.audio, ext);
+      const startMs = windows[0]?.startMs ?? 0;
+      const endMs = windows.length ? Math.max(windows[windows.length - 1].endMs, startMs + 400) : picture;
+      align = {
+        text: whole,
+        lang: speak,
+        totalMs: picture,
+        segments: [{ startMs, endMs: Math.min(picture, endMs), text: whole }],
+      };
+      break;
     }
     const pictureMs = extracted?.durationMs || opts.durationMs;
     const speech = align?.segments.map((segment) => segment.text).join(" ") || "";
