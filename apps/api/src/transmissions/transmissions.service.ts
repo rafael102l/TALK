@@ -40,7 +40,7 @@ import { FirebaseRtdbService } from "../firebase/firebase-rtdb.service";
 import { StorageService } from "../storage/storage.service";
 import { toPublicUser } from "../users/user.mapper";
 import { notifyChrome } from "../i18n/notifyChrome";
-import { containVoicePieces, extractVideoAudio, hearAlignedVoice, mixVoiceTimeline, muxVideoKeepPicture, speechWindows, type VoiceAlign } from "../ai/voice-align";
+import { containVoicePieces, extractVideoAudio, hearAlignedVoice, mixVoiceTimeline, muxVideoKeepPicture, phraseSegments, speechWindows, type VoiceAlign } from "../ai/voice-align";
 
 function normalizeClientLocalId(value?: string | null) {
   const id = typeof value === "string" ? value.trim() : "";
@@ -720,21 +720,23 @@ export class TransmissionsService {
       const ext = pulled.ext || "wav";
       const mime = ext === "wav" ? "audio/wav" : "audio/mp4";
       const picture = pulled.durationMs || opts.durationMs;
-      const heard = await this.stt.transcribeBytes(pulled.audio, speak, mime, ext).catch((error: Error) => {
-        this.logger.warn(`Video stt ${opts.transmissionId} attempt=${attempt + 1}: ${error.message}`);
-        return null;
-      });
+      const [heard, windows] = await Promise.all([
+        this.stt.transcribeBytes(pulled.audio, speak, mime, ext).catch((error: Error) => {
+          this.logger.warn(`Video stt ${opts.transmissionId} attempt=${attempt + 1}: ${error.message}`);
+          return null;
+        }),
+        speechWindows(pulled.audio, ext).catch(() => [] as { startMs: number; endMs: number }[]),
+      ]);
       const text = usableSpeech(heard?.text || "");
       const whole = text && picture >= 400 && !isHallucination(text) && !isStutterGarbage(text) ? text : "";
       if (!whole) continue;
-      const windows = await speechWindows(pulled.audio, ext);
-      const startMs = windows[0]?.startMs ?? 0;
-      const endMs = windows.length ? Math.max(windows[windows.length - 1].endMs, startMs + 400) : picture;
+      const segments = phraseSegments(whole, windows, picture);
+      if (!segments.length) continue;
       align = {
         text: whole,
         lang: speak,
         totalMs: picture,
-        segments: [{ startMs, endMs: Math.min(picture, endMs), text: whole }],
+        segments,
       };
       break;
     }
@@ -1799,7 +1801,7 @@ export class TransmissionsService {
     return { path, text: lines.join(" "), durationMs: mixed.durationMs, audio: mixed.audio };
   }
 
-  /** Video soundtrack only. The picture length is fixed; a long line starts earlier. */
+  /** Video soundtrack only. Each line stays on the seconds it was spoken. */
   private async placeVideoTranslation(opts: {
     audio: Buffer;
     audioExt: string;
@@ -1810,20 +1812,24 @@ export class TransmissionsService {
     voiceGender: "male" | "female" | "child";
     sender: User;
   }) {
-    const spoken: { startMs: number; endMs: number; tts: Buffer }[] = [];
     const cloned = readyCloneId(opts.sender);
-    for (const segment of opts.align.segments) {
-      const translated = await this.translate.translate(segment.text, opts.sourceLang, opts.language, [], false);
-      const line = (translated.text || "").trim();
-      if (!line) return null;
-      const bytes = await this.tts.speakBytes(line, opts.language, cloned, opts.voiceGender, {
-        allowEleven: true,
-        preferEleven: true,
-        timeoutMs: 8000,
-      });
-      if (!bytes?.length) return null;
-      spoken.push({ startMs: segment.startMs, endMs: segment.endMs, tts: bytes });
-    }
+    const spoken = (
+      await Promise.all(
+        opts.align.segments.map(async (segment) => {
+          const translated = await this.translate.translate(segment.text, opts.sourceLang, opts.language, [], false);
+          const line = (translated.text || "").trim();
+          if (!line) return null;
+          const bytes = await this.tts.speakBytes(line, opts.language, cloned, opts.voiceGender, {
+            allowEleven: true,
+            preferEleven: true,
+            timeoutMs: 8000,
+          });
+          if (!bytes?.length) return null;
+          return { startMs: segment.startMs, endMs: segment.endMs, tts: bytes };
+        }),
+      )
+    ).filter((row): row is { startMs: number; endMs: number; tts: Buffer } => Boolean(row));
+    if (!spoken.length) return null;
     const fitted = await containVoicePieces(spoken, opts.durationMs);
     if (!fitted?.length) return null;
     return mixVoiceTimeline(opts.audio, opts.audioExt || "wav", opts.durationMs, fitted, { contain: true });

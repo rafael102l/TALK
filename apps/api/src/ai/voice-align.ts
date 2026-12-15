@@ -110,6 +110,69 @@ export async function speechWindows(audio: Buffer, ext: string) {
   return speechSpans(decoded.samples, 16000);
 }
 
+/** Lay one transcript on the seconds the voice was actually there. One stretch keeps the whole line. */
+export function phraseSegments(
+  text: string,
+  windows: { startMs: number; endMs: number }[],
+  pictureMs: number,
+): VoiceSegment[] {
+  const words = text.split(/\s+/).filter(Boolean);
+  if (!words.length || pictureMs < 400) return [];
+  const spans: { startMs: number; endMs: number }[] = windows
+    .map((window) => ({
+      startMs: Math.max(0, Math.min(pictureMs, Math.round(window.startMs))),
+      endMs: Math.max(0, Math.min(pictureMs, Math.round(window.endMs))),
+    }))
+    .filter((window) => window.endMs - window.startMs >= 200)
+    .sort((a, b) => a.startMs - b.startMs);
+  while (spans.length > Math.min(6, words.length) && spans.length > 1) {
+    let joinAt = 0;
+    let gap = Number.POSITIVE_INFINITY;
+    for (let i = 0; i < spans.length - 1; i++) {
+      const next = spans[i + 1].startMs - spans[i].endMs;
+      if (next < gap) {
+        gap = next;
+        joinAt = i;
+      }
+    }
+    spans[joinAt] = { startMs: spans[joinAt].startMs, endMs: spans[joinAt + 1].endMs };
+    spans.splice(joinAt + 1, 1);
+  }
+  if (spans.length <= 1) {
+    const startMs = spans[0]?.startMs ?? 0;
+    const endMs = Math.max(spans[0]?.endMs ?? pictureMs, startMs + 400);
+    return [{ startMs, endMs: Math.min(pictureMs, endMs), text: words.join(" ") }];
+  }
+  const weights = spans.map((span) => Math.max(200, span.endMs - span.startMs));
+  const total = weights.reduce((sum, weight) => sum + weight, 0);
+  const counts = weights.map((weight) => Math.max(1, Math.round((weight / total) * words.length)));
+  let allocated = counts.reduce((sum, count) => sum + count, 0);
+  while (allocated > words.length) {
+    let idx = 0;
+    for (let i = 1; i < counts.length; i++) if (counts[i] > counts[idx]) idx = i;
+    if (counts[idx] <= 1) break;
+    counts[idx] -= 1;
+    allocated -= 1;
+  }
+  while (allocated < words.length) {
+    let idx = 0;
+    for (let i = 1; i < counts.length; i++) {
+      if (weights[i] / counts[i] > weights[idx] / counts[idx]) idx = i;
+    }
+    counts[idx] += 1;
+    allocated += 1;
+  }
+  const segments: VoiceSegment[] = [];
+  let cursor = 0;
+  for (let i = 0; i < spans.length; i++) {
+    const slice = words.slice(cursor, cursor + counts[i]);
+    cursor += counts[i];
+    if (!slice.length) continue;
+    segments.push({ startMs: spans[i].startMs, endMs: spans[i].endMs, text: slice.join(" ") });
+  }
+  return segments;
+}
+
 /** Cross-language voice only. null means the decoder failed and the caller keeps the old hear path. */
 export async function hearAlignedVoice(
   stt: Pick<SttService, "transcribeBytes">,
@@ -350,44 +413,44 @@ export async function mixVoiceTimeline(
   return concatVoiceTimeline(original, ext, totalMs, pieces);
 }
 
-type VoicePiece = { startMs: number; endMs: number; tts: Buffer; placeMs?: number };
+type VoicePiece = { startMs: number; endMs: number; tts: Buffer; placeMs?: number; playMs?: number };
 
 /**
- * Keep a translation inside a video. The picture length stays.
- * A longer line starts earlier so it ends with the picture. Speed-up is only
- * when the line is longer than the whole video.
+ * Keep each translated line on the seconds it was spoken. The picture length stays.
+ * A line that is longer than the gap before the next one speeds up, at most 2x.
  */
 export async function containVoicePieces(pieces: VoicePiece[], totalMs: number): Promise<VoicePiece[] | null> {
   if (!pieces.length || totalMs < 400) return null;
   const ordered = pieces
     .map((piece, index) => ({ piece, index }))
     .sort((a, b) => a.piece.startMs - b.piece.startMs || a.index - b.index);
-  const durations: number[] = [];
-  for (const row of ordered) {
-    const ms = await probeBufferMs(row.piece.tts, "mp3");
-    if (!ms) return null;
-    durations.push(ms);
-  }
-  let limit = totalMs;
-  const placed: VoicePiece[] = new Array(ordered.length);
-  for (let i = ordered.length - 1; i >= 0; i--) {
-    const piece = ordered[i].piece;
-    let tts = piece.tts;
-    let ms = durations[i];
-    let place = piece.startMs;
-    if (place + ms > limit) place = limit - ms;
-    if (place < 0) {
-      const slot = Math.max(400, limit);
-      const sped = await speedToFit(tts, ms, slot);
-      if (!sped) return null;
-      tts = sped.audio;
-      ms = sped.ms;
-      place = Math.max(0, limit - ms);
-    }
-    placed[i] = { startMs: piece.startMs, endMs: piece.endMs, placeMs: Math.max(0, Math.round(place)), tts };
-    limit = placed[i].placeMs ?? 0;
-  }
-  return ordered.map((row, index) => placed[index]);
+  const durations = await Promise.all(ordered.map((row) => probeBufferMs(row.piece.tts, "mp3")));
+  if (durations.some((ms) => !ms)) return null;
+  const placed: Array<VoicePiece | undefined> = new Array(ordered.length);
+  await Promise.all(
+    ordered.map(async (row, i) => {
+      const piece = row.piece;
+      const nextStart = i + 1 < ordered.length ? ordered[i + 1].piece.startMs : totalMs;
+      const slot = Math.max(400, nextStart - piece.startMs);
+      let tts = piece.tts;
+      let ms = durations[i];
+      if (ms > slot) {
+        const sped = await speedToFit(tts, ms, slot);
+        if (!sped) return;
+        tts = sped.audio;
+        ms = sped.ms;
+      }
+      placed[i] = {
+        startMs: piece.startMs,
+        endMs: piece.endMs,
+        placeMs: piece.startMs,
+        playMs: Math.max(200, Math.min(ms, slot)),
+        tts,
+      };
+    }),
+  );
+  if (placed.some((row) => !row)) return null;
+  return placed.filter((row): row is VoicePiece => Boolean(row));
 }
 
 async function probeBufferMs(audio: Buffer, ext: string) {
@@ -568,13 +631,16 @@ async function overlayVoiceTimeline(
       const a = Math.max(0, Math.min(raw.length, Math.round((piece.startMs * rate) / 1000)));
       const b = Math.max(a, Math.min(raw.length, Math.round((piece.endMs * rate) / 1000)));
       const spoken = raw.subarray(a, Math.max(b, a + 1));
-      const voiceRms = rms(voice);
       const spokenRms = rms(spoken);
-      const scale = voiceRms > 1e-5 ? Math.min(2.2, Math.max(0.35, (spokenRms || 0.12) / voiceRms)) : 1;
       const placeAt = piece.placeMs ?? piece.startMs;
       let start = Math.max(0, Math.round((placeAt * rate) / 1000));
       let voiceUse = voice;
       if (contain) {
+        const capMs = piece.playMs && piece.playMs > 0 ? piece.playMs : 0;
+        if (capMs) {
+          const cap = Math.max(1, Math.round((capMs * rate) / 1000));
+          if (voiceUse.length > cap) voiceUse = voiceUse.subarray(0, cap);
+        }
         if (start >= bed.length) continue;
         if (start + voiceUse.length > bed.length) voiceUse = voiceUse.subarray(0, bed.length - start);
         const cover = Math.min(bed.length, start + voiceUse.length);
@@ -583,6 +649,17 @@ async function overlayVoiceTimeline(
         const grown = new Float32Array(start + voiceUse.length);
         grown.set(bed);
         bed = grown;
+      }
+      const voiceRms = rms(voiceUse);
+      let scale = 1;
+      if (voiceRms > 1e-5) {
+        if (contain) {
+          const under = rms(bed.subarray(start, Math.min(bed.length, start + voiceUse.length)));
+          const lead = Math.max((spokenRms || 0.12) * 1.8, under * 2.6, 0.09);
+          scale = Math.min(4, Math.max(0.6, lead / voiceRms));
+        } else {
+          scale = Math.min(2.2, Math.max(0.35, (spokenRms || 0.12) / voiceRms));
+        }
       }
       for (let i = 0; i < voiceUse.length; i++) bed[start + i] += voiceUse[i] * scale;
     }
