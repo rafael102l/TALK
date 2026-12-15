@@ -30,6 +30,10 @@ function ffmpegBin() {
   } catch {
     /* package not installed — the build script downloads it */
   }
+  const vendor = join("vendor", process.platform === "win32" ? "ffmpeg.exe" : "ffmpeg");
+  found.push(join(process.cwd(), vendor));
+  found.push(join(process.cwd(), "apps", "api", vendor));
+  found.push(join(__dirname, "..", "..", vendor));
   for (const bin of found) {
     if (!bin || !existsSync(bin)) continue;
     try {

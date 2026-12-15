@@ -1,35 +1,27 @@
 const fs = require("fs");
+const path = require("path");
 const { spawnSync } = require("child_process");
 
-function resolveBin() {
+function ready(bin) {
+  if (!bin || !fs.existsSync(bin)) return false;
   try {
-    return require("ffmpeg-static");
-  } catch (error) {
-    console.error("ffmpeg-static is not installed:", error.message);
-    process.exit(1);
+    fs.chmodSync(bin, 0o755);
+  } catch {
+    /* Windows has no executable bit */
   }
+  console.log("ffmpeg ready", bin);
+  return true;
 }
 
-let bin = resolveBin();
-if (!bin || !fs.existsSync(bin)) {
-  let install;
-  try {
-    install = require.resolve("ffmpeg-static/install.js");
-  } catch (error) {
-    console.error("ffmpeg install script missing:", error.message);
-    process.exit(1);
-  }
-  const run = spawnSync(process.execPath, [install], { stdio: "inherit" });
-  if (run.status) process.exit(run.status || 1);
-  bin = resolveBin();
-}
-if (!bin || !fs.existsSync(bin)) {
-  console.error("ffmpeg binary was not downloaded:", bin);
-  process.exit(1);
-}
+const vendor = path.join(__dirname, "..", "vendor", process.platform === "win32" ? "ffmpeg.exe" : "ffmpeg");
+if (ready(process.env.FFMPEG_BIN) || ready(vendor)) process.exit(0);
 try {
-  fs.chmodSync(bin, 0o755);
+  if (ready(require("ffmpeg-static"))) process.exit(0);
 } catch {
-  /* Windows has no executable bit */
+  /* installed by the build when the package is present */
 }
-console.log("ffmpeg ready", bin);
+const fetched = spawnSync(process.execPath, [path.join(__dirname, "fetch-ffmpeg.cjs")], { stdio: "inherit" });
+if (fetched.status) process.exit(fetched.status || 1);
+if (ready(process.env.FFMPEG_BIN) || ready(vendor)) process.exit(0);
+console.error("ffmpeg binary was not downloaded:", vendor);
+process.exit(1);

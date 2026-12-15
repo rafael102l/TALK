@@ -10,7 +10,7 @@ services:
     runtime: node
     plan: free
     region: frankfurt
-    buildCommand: npm run render:build
+    buildCommand: node apps/api/scripts/fetch-ffmpeg.cjs && export FFMPEG_BIN="$PWD/apps/api/vendor/ffmpeg" && npm run render:build
     startCommand: npm run start
     envVars:
       - key: SKIP_INSTALL_DEPS

@@ -6,6 +6,7 @@ dist
 .env
 .env.local
 apps/api/storage
+apps/api/vendor
 apps/api/prisma/dev.db
 apps/api/prisma/schema.runtime.prisma
 apps/api/serviceAccountKey.json
