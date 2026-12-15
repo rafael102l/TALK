@@ -445,6 +445,8 @@ export class TransmissionsService {
       clientLocalId?: string;
       releasedAt?: number;
       previewJpeg?: string;
+      speakLang?: string;
+      sourceLanguage?: string;
     },
     kind: "image" | "video",
   ) {
@@ -499,7 +501,8 @@ export class TransmissionsService {
     const mediaUrl = this.storage.publicUrl(saved);
     const quoted = decodeReply(packed);
     const readyAt = Date.now();
-    const speakNorm = String(sender.speakLang || sender.listenLang || "")
+    const liveSender = (await this.prisma.user.findUnique({ where: { id: sender.id } })) || sender;
+    const speakNorm = String(input.speakLang || input.sourceLanguage || liveSender.speakLang || liveSender.listenLang || "")
       .trim()
       .slice(0, 2)
       .toLowerCase();
@@ -574,7 +577,7 @@ export class TransmissionsService {
         transmissionId: transmission.id,
         channelId: transmission.channelId,
         videoPath: saved,
-        sender,
+        sender: liveSender,
         targets: crossVideo,
         caption: quoted.text || "",
         reply: quoted.reply,
@@ -694,18 +697,40 @@ export class TransmissionsService {
       list.push(target);
       groups.set(target.language, list);
     }
-    let extracted: { audio: Buffer; durationMs: number } | null = null;
+    let extracted: { audio: Buffer; durationMs: number; ext: string } | null = null;
     let align: VoiceAlign | null = null;
     try {
       extracted = await extractVideoAudio(this.storage.absolutePath(opts.videoPath));
       if (extracted?.audio.length) {
-        align = await hearAlignedVoice(this.stt, extracted.audio, "m4a", "audio/mp4", speak);
+        align = await hearAlignedVoice(this.stt, extracted.audio, extracted.ext || "m4a", "audio/mp4", speak);
+        if (!align?.segments.length) {
+          const heard = await this.stt.transcribeBytes(
+            extracted.audio,
+            speak,
+            "audio/mp4",
+            extracted.ext || "m4a",
+          ).catch(() => ({ text: "", lang: speak }));
+          const text = usableSpeech(heard.text || "");
+          const picture = extracted.durationMs || opts.durationMs;
+          if (text && picture >= 400 && !isHallucination(text) && !isStutterGarbage(text)) {
+            align = {
+              text,
+              lang: speak,
+              totalMs: picture,
+              segments: [{ startMs: 0, endMs: picture, text }],
+            };
+          }
+        }
       }
     } catch (error) {
       this.logger.warn(`Video hear ${opts.transmissionId}: ${(error as Error).message}`);
     }
     const pictureMs = extracted?.durationMs || opts.durationMs;
+    this.logger.log(
+      `Video dub ${opts.transmissionId} speak=${speak} hear=${opts.targets.map((row) => row.language).join(",") || "-"} segments=${align?.segments.length || 0} audio=${extracted?.audio.length || 0}`,
+    );
     if (!extracted?.audio.length || !align?.segments.length || pictureMs < 400) {
+      this.logger.warn(`Video dub keep original ${opts.transmissionId} speak=${speak}`);
       deliver(opts.targets, originalUrl, opts.mediaBytes);
       return;
     }
@@ -721,8 +746,25 @@ export class TransmissionsService {
           voiceGender: opts.voiceGender,
           sender: opts.sender,
         });
-        const video = mixed ? await muxVideoKeepPicture(this.storage.absolutePath(opts.videoPath), mixed.audio, pictureMs) : null;
+        let soundtrack = mixed?.audio;
+        if (!soundtrack?.length) {
+          const line = align.segments.map((segment) => segment.text).join(" ");
+          const translated = await this.translate.translate(line, speak, hear, [], false);
+          const said = usableSpeech(translated.text || "");
+          if (said) {
+            soundtrack =
+              (await this.tts.speakBytes(said, hear, readyCloneId(opts.sender), opts.voiceGender, {
+                allowEleven: true,
+                preferEleven: true,
+                timeoutMs: 8000,
+              })) || undefined;
+          }
+        }
+        const video = soundtrack?.length
+          ? await muxVideoKeepPicture(this.storage.absolutePath(opts.videoPath), soundtrack, pictureMs)
+          : null;
         if (!video?.length) {
+          this.logger.warn(`Video dub mux failed ${opts.transmissionId} ${hear}`);
           deliver(rows, originalUrl, opts.mediaBytes);
           continue;
         }

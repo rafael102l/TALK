@@ -378,20 +378,17 @@ async function speedToFit(audio: Buffer, fromMs: number, intoMs: number) {
   }
 }
 
-/** Audio track only. The picture bytes are not decoded. */
-export async function extractVideoAudio(videoPath: string) {
-  const durationMs = await probeDurationMs(videoPath);
+async function pullVideoTrack(videoPath: string, durationMs: number, outName: string, args: string[]) {
   const dir = await mkdtemp(join(tmpdir(), "talk-vid-"));
   try {
-    const out = join(dir, "a.m4a");
-    await exec(
-      ffmpegBin(),
-      ["-hide_banner", "-loglevel", "error", "-y", "-i", videoPath, "-vn", "-ac", "1", "-c:a", "aac", "-b:a", "96k", out],
-      { timeout: 90000 },
-    );
+    const out = join(dir, outName);
+    await exec(ffmpegBin(), ["-hide_banner", "-loglevel", "error", "-y", "-i", videoPath, ...args, out], {
+      timeout: 90000,
+    });
     const audio = await readFile(out);
     if (!audio.length) return null;
-    return { audio, durationMs: durationMs || (await probeDurationMs(out)) };
+    const ext = outName.split(".").pop() || "m4a";
+    return { audio, durationMs: durationMs || (await probeDurationMs(out)), ext };
   } catch {
     return null;
   } finally {
@@ -399,11 +396,20 @@ export async function extractVideoAudio(videoPath: string) {
   }
 }
 
+/** Audio track only. The picture bytes are not decoded. */
+export async function extractVideoAudio(videoPath: string) {
+  const durationMs = await probeDurationMs(videoPath);
+  const aac = await pullVideoTrack(videoPath, durationMs, "a.m4a", ["-vn", "-ac", "1", "-c:a", "aac", "-b:a", "96k"]);
+  if (aac) return aac;
+  return pullVideoTrack(videoPath, durationMs, "a.wav", ["-vn", "-map", "0:a:0?", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le"]);
+}
+
 /** Put a new soundtrack on the video. The picture stream is copied. */
 export async function muxVideoKeepPicture(videoPath: string, audio: Buffer, durationMs: number) {
   const dir = await mkdtemp(join(tmpdir(), "talk-mux-"));
   try {
-    const audioPath = join(dir, "a.m4a");
+    const audioName = audio.length > 3 && (audio.subarray(0, 3).toString() === "ID3" || audio[0] === 0xff) ? "a.mp3" : "a.m4a";
+    const audioPath = join(dir, audioName);
     const out = join(dir, "out.mp4");
     await writeFile(audioPath, audio);
     const seconds = Math.max(0.3, durationMs / 1000);
