@@ -25,10 +25,16 @@ function ffmpegBin() {
   const fromEnv = process.env.FFMPEG_BIN;
   if (fromEnv) found.push(fromEnv);
   try {
+    const installed = require("@ffmpeg-installer/ffmpeg") as { path?: string };
+    if (installed?.path) found.push(installed.path);
+  } catch {
+    /* installed from the npm package on the server; no separate download */
+  }
+  try {
     const bin = require("ffmpeg-static") as string | null;
     if (bin) found.push(bin);
   } catch {
-    /* package not installed — the build script downloads it */
+    /* older installs kept this package */
   }
   const vendor = join("vendor", process.platform === "win32" ? "ffmpeg.exe" : "ffmpeg");
   found.push(join(process.cwd(), vendor));
