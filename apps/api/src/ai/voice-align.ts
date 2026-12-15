@@ -1,4 +1,5 @@
 import { execFile } from "child_process";
+import { chmodSync, existsSync } from "fs";
 import { createRequire } from "module";
 import { mkdtemp, readFile, rm, writeFile } from "fs/promises";
 import { tmpdir } from "os";
@@ -20,11 +21,23 @@ export type VoiceAlign = {
 };
 
 function ffmpegBin() {
+  const found: string[] = [];
+  const fromEnv = process.env.FFMPEG_BIN;
+  if (fromEnv) found.push(fromEnv);
   try {
     const bin = require("ffmpeg-static") as string | null;
-    if (bin) return bin;
+    if (bin) found.push(bin);
   } catch {
-    /* system ffmpeg */
+    /* package not installed — the build script downloads it */
+  }
+  for (const bin of found) {
+    if (!bin || !existsSync(bin)) continue;
+    try {
+      chmodSync(bin, 0o755);
+    } catch {
+      /* Windows has no executable bit */
+    }
+    return bin;
   }
   return "ffmpeg";
 }
@@ -389,7 +402,16 @@ async function pullVideoTrack(videoPath: string, durationMs: number, outName: st
     if (!audio.length) return null;
     const ext = outName.split(".").pop() || "m4a";
     return { audio, durationMs: durationMs || (await probeDurationMs(out)), ext };
-  } catch {
+  } catch (error) {
+    const err = error as { message?: string; stderr?: string };
+    const detail = String(err.stderr || err.message || "ffmpeg failed")
+      .split("\n")
+      .map((line) => line.trim())
+      .filter(Boolean)
+      .slice(-2)
+      .join(" ")
+      .slice(0, 280);
+    console.warn(`[video] ffmpeg ${outName} bin=${ffmpegBin()}: ${detail}`);
     return null;
   } finally {
     await rm(dir, { recursive: true, force: true });
@@ -399,9 +421,9 @@ async function pullVideoTrack(videoPath: string, durationMs: number, outName: st
 /** Audio track only. The picture bytes are not decoded. */
 export async function extractVideoAudio(videoPath: string) {
   const durationMs = await probeDurationMs(videoPath);
-  const aac = await pullVideoTrack(videoPath, durationMs, "a.m4a", ["-vn", "-ac", "1", "-c:a", "aac", "-b:a", "96k"]);
-  if (aac) return aac;
-  return pullVideoTrack(videoPath, durationMs, "a.wav", ["-vn", "-map", "0:a:0?", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le"]);
+  const wav = await pullVideoTrack(videoPath, durationMs, "a.wav", ["-vn", "-map", "0:a:0?", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le"]);
+  if (wav) return wav;
+  return pullVideoTrack(videoPath, durationMs, "a.m4a", ["-vn", "-ac", "1", "-c:a", "aac", "-b:a", "96k"]);
 }
 
 /** Put a new soundtrack on the video. The picture stream is copied. */
@@ -444,7 +466,16 @@ export async function muxVideoKeepPicture(videoPath: string, audio: Buffer, dura
     );
     const video = await readFile(out);
     return video.length ? video : null;
-  } catch {
+  } catch (error) {
+    const err = error as { message?: string; stderr?: string };
+    const detail = String(err.stderr || err.message || "mux failed")
+      .split("\n")
+      .map((line) => line.trim())
+      .filter(Boolean)
+      .slice(-2)
+      .join(" ")
+      .slice(0, 280);
+    console.warn(`[video] mux bin=${ffmpegBin()}: ${detail}`);
     return null;
   } finally {
     await rm(dir, { recursive: true, force: true });

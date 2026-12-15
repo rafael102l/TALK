@@ -12,6 +12,7 @@ import {
 import { Prisma, User } from "@prisma/client";
 import { decodeReply, HistoryItem, packReply, SOCKET_EVENTS, TransmissionReadyPayload } from "@talk/shared";
 import { randomUUID } from "crypto";
+import { existsSync } from "fs";
 import { readFile } from "fs/promises";
 import {
   SttService,
@@ -591,6 +592,7 @@ export class TransmissionsService {
         preview,
         hidePhoto,
         voiceGender: sender.voiceGender === "female" || sender.voiceGender === "child" ? sender.voiceGender : "male",
+        speak: speakNorm,
       }).catch((error: Error) => {
         this.logger.warn(`Video dub failed ${transmission.id}: ${error.message}`);
       });
@@ -628,9 +630,10 @@ export class TransmissionsService {
     preview: string;
     hidePhoto: Set<string>;
     voiceGender: "male" | "female" | "child";
+    speak: string;
   }) {
     const senderPublic = toPublicUser(opts.sender);
-    const speak = String(opts.sender.speakLang || opts.sender.listenLang || "")
+    const speak = String(opts.speak || opts.sender.speakLang || opts.sender.listenLang || "")
       .trim()
       .slice(0, 2)
       .toLowerCase();
@@ -699,16 +702,22 @@ export class TransmissionsService {
     }
     let extracted: { audio: Buffer; durationMs: number; ext: string } | null = null;
     let align: VoiceAlign | null = null;
+    const videoFile = this.storage.absolutePath(opts.videoPath);
     try {
-      extracted = await extractVideoAudio(this.storage.absolutePath(opts.videoPath));
+      if (!existsSync(videoFile)) {
+        this.logger.warn(`Video file missing ${opts.transmissionId} ${videoFile}`);
+      }
+      extracted = await extractVideoAudio(videoFile);
       if (extracted?.audio.length) {
-        align = await hearAlignedVoice(this.stt, extracted.audio, extracted.ext || "m4a", "audio/mp4", speak);
+        const ext = extracted.ext || "wav";
+        const mime = ext === "wav" ? "audio/wav" : "audio/mp4";
+        align = await hearAlignedVoice(this.stt, extracted.audio, ext, mime, speak);
         if (!align?.segments.length) {
           const heard = await this.stt.transcribeBytes(
             extracted.audio,
             speak,
-            "audio/mp4",
-            extracted.ext || "m4a",
+            mime,
+            ext,
           ).catch(() => ({ text: "", lang: speak }));
           const text = usableSpeech(heard.text || "");
           const picture = extracted.durationMs || opts.durationMs;
@@ -739,6 +748,7 @@ export class TransmissionsService {
         const hear = language.trim().slice(0, 2).toLowerCase();
         const mixed = await this.placeVideoTranslation({
           audio: extracted.audio,
+          audioExt: extracted.ext || "wav",
           durationMs: pictureMs,
           align,
           sourceLang: speak,
@@ -1765,6 +1775,7 @@ export class TransmissionsService {
   /** Video soundtrack only. The picture length is fixed; a long line starts earlier. */
   private async placeVideoTranslation(opts: {
     audio: Buffer;
+    audioExt: string;
     durationMs: number;
     align: VoiceAlign;
     sourceLang: string;
@@ -1788,7 +1799,7 @@ export class TransmissionsService {
     }
     const fitted = await containVoicePieces(spoken, opts.durationMs);
     if (!fitted?.length) return null;
-    return mixVoiceTimeline(opts.audio, "m4a", opts.durationMs, fitted, { contain: true });
+    return mixVoiceTimeline(opts.audio, opts.audioExt || "wav", opts.durationMs, fitted, { contain: true });
   }
 
   private async finish(
@@ -2533,11 +2544,22 @@ export class TransmissionsService {
         detectLang(quoted.text) || tx.sender.speakLang || tx.sender.listenLang;
       const listenLang = row.language || user.listenLang || user.speakLang;
       const sameLang = listenLang === sourceLang;
-      const langRender = tx.renders.find((r) => r.language === listenLang) ?? tx.renders[0];
+      const langCode = (value: string | null | undefined) => String(value || "").trim().slice(0, 2).toLowerCase();
+      const speakerCode = langCode(tx.sender.speakLang || tx.sender.listenLang);
+      const hearCode = langCode(row.language || user.listenLang || user.speakLang);
+      const videoCross = kind === "video" && Boolean(speakerCode && hearCode && speakerCode !== hearCode);
+      const langRender =
+        tx.renders.find((item) => item.language === listenLang || langCode(item.language) === hearCode) ?? tx.renders[0];
+      const videoFresh = Date.now() - tx.createdAt.getTime() < 180_000;
       // Walkie replies: play in the listener's language (TTS) when languages differ.
       const audioUrl =
         kind === "video"
-          ? publicMedia(this.storage, langRender?.audioUrl || tx.originalAudioUrl)
+          ? publicMedia(
+              this.storage,
+              videoCross
+                ? langRender?.audioUrl || (videoFresh ? null : tx.originalAudioUrl)
+                : langRender?.audioUrl || tx.originalAudioUrl,
+            )
           : kind === "walkie" && !sameLang
             ? publicMedia(this.storage, langRender?.audioUrl)
             : publicMedia(this.storage, sameLang ? tx.originalAudioUrl : langRender?.audioUrl || tx.originalAudioUrl);

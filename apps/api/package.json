@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "scripts": {
-    "build": "tsc -p tsconfig.json --pretty false",
+    "build": "tsc -p tsconfig.json --pretty false && node scripts/ensure-ffmpeg.cjs",
     "start": "node dist/main.js",
     "start:dev": "tsc -p tsconfig.json && node --watch dist/main.js",
     "start:prod": "node scripts/ensure-db.cjs && node dist/main.js",
