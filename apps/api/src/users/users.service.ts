@@ -2,6 +2,9 @@ import { BadRequestException, Injectable, NotFoundException } from "@nestjs/comm
 import { User } from "@prisma/client";
 import { SOCKET_EVENTS } from "@talk/shared";
 import { VoiceCloneService } from "../ai/voice-clone.service";
+import { TtsService } from "../ai/tts.service";
+import { voiceSampleCheck } from "../ai/voice-align";
+import { forgetUser } from "../auth/load-user";
 import { ContactsService } from "../contacts/contacts.service";
 import { PrismaService } from "../prisma/prisma.service";
 import { RealtimeGateway } from "../realtime/realtime.gateway";
@@ -14,6 +17,7 @@ export class UsersService {
     private readonly prisma: PrismaService,
     private readonly storage: StorageService,
     private readonly voiceClone: VoiceCloneService,
+    private readonly tts: TtsService,
     private readonly realtime: RealtimeGateway,
     private readonly contacts: ContactsService,
   ) {}
@@ -99,8 +103,14 @@ export class UsersService {
   }
 
   async cloneVoice(user: User, file: Express.Multer.File) {
-    if (user.plan !== "PLUS") {
-      throw new BadRequestException("שיבוט קול זמין במסלול PLUS בלבד");
+    const check = await voiceSampleCheck(file.buffer, extFrom(file));
+    if (!check.ok) {
+      await this.prisma.user.update({
+        where: { id: user.id },
+        data: { voiceCloneStatus: "FAILED" },
+      });
+      forgetUser(user.id);
+      throw new BadRequestException(check.reason);
     }
     await this.prisma.user.update({
       where: { id: user.id },
@@ -114,14 +124,33 @@ export class UsersService {
         where: { id: user.id },
         data: { elevenVoiceId: voiceId, voiceCloneStatus: "READY" },
       });
+      forgetUser(user.id);
       return toPublicUser(updated);
     } catch {
       const updated = await this.prisma.user.update({
         where: { id: user.id },
         data: { voiceCloneStatus: "FAILED" },
       });
+      forgetUser(user.id);
       return toPublicUser(updated);
     }
+  }
+
+  /** One short line in another language, so the speaker can hear the cloned voice before continuing. */
+  async voicePreview(user: User) {
+    const fresh = (await this.prisma.user.findUnique({ where: { id: user.id } })) || user;
+    const voiceId = fresh.elevenVoiceId || "";
+    if (fresh.voiceCloneStatus !== "READY" || !voiceId || voiceId.startsWith("mock-")) {
+      throw new BadRequestException("הקול עדיין לא מוכן");
+    }
+    const gender = fresh.voiceGender === "female" || fresh.voiceGender === "child" ? fresh.voiceGender : "male";
+    const bytes = await this.tts.speakBytes("Hello. This is my voice.", "en", voiceId, gender, {
+      allowEleven: true,
+      preferEleven: true,
+      timeoutMs: 8000,
+    });
+    if (!bytes?.length) throw new BadRequestException("לא הצלחנו להשמיע את הבדיקה");
+    return { audioBase64: bytes.toString("base64"), mime: "audio/mpeg" as const };
   }
 
   async saveAvatar(user: User, file: Express.Multer.File) {

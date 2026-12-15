@@ -3,7 +3,10 @@ import { FileInterceptor } from "@nestjs/platform-express";
 import { memoryStorage } from "multer";
 import { extname } from "path";
 import { apiLangCode, keepSpeechCode } from "@talk/shared";
+import { User } from "@prisma/client";
 import { JwtAuthGuard } from "../auth/jwt-auth.guard";
+import { CurrentUser } from "../auth/current-user.decorator";
+import { readyCloneId } from "./voice-clone.service";
 import { TranslateDto, TranslatorDto, TranslatorSpeakDto } from "./translate.dto";
 import { TranslateService } from "./translate.service";
 import { TranslatorService } from "./translator.service";
@@ -60,7 +63,12 @@ export class AiController {
   }
 
   @Post("translator/speak")
-  async translatorSpeak(@Body() body: TranslatorSpeakDto) {
-    return this.translator.speakTurn(body.text || "", keepSpeechCode(body.lang, "en"), body.gender || "male");
+  async translatorSpeak(@CurrentUser() user: User, @Body() body: TranslatorSpeakDto) {
+    return this.translator.speakTurn(
+      body.text || "",
+      keepSpeechCode(body.lang, "en"),
+      body.gender || "male",
+      readyCloneId(user),
+    );
   }
 }

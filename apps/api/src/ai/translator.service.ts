@@ -72,6 +72,14 @@ export class TranslatorService {
     const langB = keepLang(input.langB, "en");
     const empty = { sourceText: "", translatedText: "", sourceLang: "", targetLang: "" };
     const preset = (input.text || "").replace(/\s+/g, " ").trim();
+    if (sameChoice(langA, langB)) {
+      if (preset) return { sourceText: preset, translatedText: preset, sourceLang: langA, targetLang: langA };
+      if (!input.audio?.length) return empty;
+      const heard = await this.whisperFor(input.audio, langA, input.mime || "audio/mp4", input.ext || "m4a");
+      const text = sanitizeTranscript(heard.text);
+      if (!text || heard.rejected) return empty;
+      return { sourceText: text, translatedText: text, sourceLang: langA, targetLang: langA };
+    }
     if (preset) {
       const sourceLang = pickSpoken(null, "", preset, langA, langB) || langA;
       const targetLang = otherLang(sourceLang, langA, langB);
@@ -134,6 +142,17 @@ export class TranslatorService {
     });
     const sourceLang = matchChoice(turn.sourceLang, langA, langB);
     const targetLang = otherLang(sourceLang, langA, langB);
+    if (sameChoice(langA, langB) && turn.sourceText) {
+      return {
+        sourceText: turn.sourceText,
+        translatedText: turn.sourceText,
+        sourceLang: langA,
+        targetLang: langA,
+        audioBase64: "",
+        mime: "audio/mpeg" as const,
+        speakerGender: voice,
+      };
+    }
     if (!sourceLang || !targetLang || !turn.sourceText) {
       return {
         sourceText: "",
@@ -158,12 +177,13 @@ export class TranslatorService {
     };
   }
 
-  async speakTurn(text: string, lang: string, gender: VoiceGender = "male") {
+  async speakTurn(text: string, lang: string, gender: VoiceGender = "male", voiceId?: string | null) {
     const spoken = sanitizeTranscript(text);
     if (!spoken) return { audioBase64: "", mime: "audio/mpeg" as const };
     let audio: Buffer | null = null;
     try {
-      audio = await this.speakMp3(spoken, keepLang(lang, "en"), gender);
+      audio = await this.speakMp3(spoken, keepLang(lang, "en"), gender, voiceId);
+      if (!audio?.length && voiceId) audio = await this.speakMp3(spoken, keepLang(lang, "en"), gender, null);
     } catch {
       audio = null;
     }
@@ -569,8 +589,8 @@ export class TranslatorService {
     }
   }
 
-  private async speakMp3(text: string, lang: string, gender: VoiceGender) {
-    const native = await this.viaElevenMp3(text, lang, gender);
+  private async speakMp3(text: string, lang: string, gender: VoiceGender, voiceId?: string | null) {
+    const native = await this.viaElevenMp3(text, lang, gender, voiceId);
     if (native?.length) return native;
     return this.viaOpenAiMp3(text, gender);
   }
@@ -595,11 +615,11 @@ export class TranslatorService {
     return buffer.length ? buffer : null;
   }
 
-  private async viaElevenMp3(text: string, lang: string, gender: VoiceGender) {
+  private async viaElevenMp3(text: string, lang: string, gender: VoiceGender, voiceId?: string | null) {
     const key = process.env.ELEVENLABS_API_KEY;
     if (!key) return null;
     const plan = elevenVoicePlan(lang);
-    const id = ELEVEN_VOICE[gender] || ELEVEN_VOICE.male;
+    const id = voiceId && !voiceId.startsWith("mock-") ? voiceId : ELEVEN_VOICE[gender] || ELEVEN_VOICE.male;
     const body: Record<string, unknown> = {
       text: text.slice(0, 4000),
       model_id: plan.model,

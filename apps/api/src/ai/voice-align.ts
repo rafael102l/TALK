@@ -55,6 +55,17 @@ async function decodePcm(audio: Buffer, ext: string) {
   }).catch(() => null);
 }
 
+/** A clone sample must contain real speech, long enough to copy a voice. */
+export async function voiceSampleCheck(audio: Buffer, ext: string) {
+  const decoded = await decodePcm(audio, ext);
+  if (!decoded) return { ok: false as const, reason: "לא הצלחנו לקרוא את ההקלטה" };
+  if (decoded.totalMs < 15_000) return { ok: false as const, reason: "ההקלטה קצרה מדי. הקריאו את כל המלל." };
+  if (decoded.totalMs > 90_000) return { ok: false as const, reason: "ההקלטה ארוכה מדי." };
+  const spoken = speechSpans(decoded.samples, 16000).reduce((sum, span) => sum + (span.endMs - span.startMs), 0);
+  if (spoken < 8_000) return { ok: false as const, reason: "לא נשמע מספיק דיבור. הקריאו את המלל במקום שקט." };
+  return { ok: true as const, reason: "" };
+}
+
 async function cutWav(audio: Buffer, ext: string, startMs: number, endMs: number) {
   const start = Math.max(0, startMs) / 1000;
   const dur = Math.max(0.12, (endMs - startMs) / 1000);

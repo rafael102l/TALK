@@ -29,3 +29,12 @@ export class VoiceCloneService {
     return data.voice_id;
   }
 }
+
+/** The sender's own voice, only after a sample was approved and the plan includes it. */
+export function readyCloneId(
+  user: { plan?: string | null; voiceCloneStatus?: string | null; elevenVoiceId?: string | null } | null | undefined,
+) {
+  const id = user?.elevenVoiceId || "";
+  if (user?.plan === "PLUS" && user.voiceCloneStatus === "READY" && id && !id.startsWith("mock-")) return id;
+  return null;
+}

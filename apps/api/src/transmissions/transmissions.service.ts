@@ -28,6 +28,7 @@ import {
 } from "../ai/stt.service";
 import { TranslateService } from "../ai/translate.service";
 import { TtsService } from "../ai/tts.service";
+import { readyCloneId } from "../ai/voice-clone.service";
 import { ChannelsService } from "../channels/channels.service";
 import { ContactsService } from "../contacts/contacts.service";
 import { PrismaService } from "../prisma/prisma.service";
@@ -228,8 +229,13 @@ export class TransmissionsService {
     if (kind === "voice" && transmission.originalAudioUrl) {
       void this.dispatchVoiceSenderAck(transmission, sender, speakerLang, clientRelease);
     }
-    // Same-lang recipients: fire original audio immediately (no finish/STT wait).
-    if (kind === "voice" && sameLanguage && transmission.originalAudioUrl) {
+    // Same-lang recipients hear the original immediately, even when other recipients need a translation.
+    const sameVoiceIds = users
+      .filter((user) => user.id !== sender.id && normPair(user.listenLang || user.speakLang) === speakNorm)
+      .map((user) => user.id);
+    const voicePrefire =
+      kind === "voice" && Boolean(transmission.originalAudioUrl) && Boolean(speakNorm) && sameVoiceIds.length > 0;
+    if (voicePrefire) {
       void this.dispatchVoiceSameLangRecipients(
         transmission,
         sender,
@@ -242,7 +248,8 @@ export class TransmissionsService {
       clientRelease,
       sameLanguage,
       originalAudioB64: originalB64,
-      prefireRecipients: Boolean(kind === "voice" && sameLanguage),
+      prefireRecipients: Boolean(sameLanguage && voicePrefire),
+      prefiredUserIds: sameLanguage ? undefined : sameVoiceIds,
     });
     void Promise.all(
       deliverUsers.map(async (target) => {
@@ -337,7 +344,7 @@ export class TransmissionsService {
           .trim()
           .slice(0, 2)
           .toLowerCase();
-        if (speak && hear && hear !== speak) continue;
+        if (!speak || hear !== speak) continue;
         const payload: TransmissionReadyPayload = {
           transmissionId: transmission.id,
           channelId: transmission.channelId,
@@ -832,18 +839,19 @@ export class TransmissionsService {
       group: Boolean(input.channelId?.trim()),
     };
 
-    // Emit-first to same-lang peers (and to all peers when languages match).
-    let prefired = 0;
-    if (sameLanguage) {
+    // Same-lang peers get the original now. A different language in the same send still waits for translation.
+    const prefiredIds: string[] = [];
+    if (speakNorm) {
       for (const target of deliverUsers) {
         if (!target.id || target.id === sender.id) continue;
         const hear = normPair(target.listenLang || target.speakLang);
+        if (hear !== speakNorm) continue;
+        prefiredIds.push(target.id);
         const reached = this.realtime.emitToUser(target.id, SOCKET_EVENTS.TRANSMISSION_READY, {
           ...basePayload,
           language: hear || speakerLang,
           audioB64,
         });
-        prefired += 1;
         if (!reached || !this.presence.isChatOnline(target.id)) {
           void this.push.notifyOfflineMessage(target.id, {
             transmissionId,
@@ -873,7 +881,7 @@ export class TransmissionsService {
     });
 
     this.logger.log(
-      `Voice emit-first ${transmissionId} sameLang=${sameLanguage} prefired=${prefired} bytes=${file.buffer.length} at ${Date.now() - started}ms`,
+      `Voice emit-first ${transmissionId} sameLang=${sameLanguage} prefired=${prefiredIds.length} bytes=${file.buffer.length} at ${Date.now() - started}ms`,
     );
 
     // Persist + cross-lang finish in background (HTTP upload no longer on the critical path).
@@ -907,7 +915,7 @@ export class TransmissionsService {
                   .trim()
                   .slice(0, 2)
                   .toLowerCase(),
-                ...(sameLanguage ? { deliveredAt: new Date() } : {}),
+                ...(normPair(user.listenLang || user.speakLang) === speakNorm ? { deliveredAt: new Date() } : {}),
               })),
             },
           },
@@ -917,7 +925,8 @@ export class TransmissionsService {
           clientRelease: releasedAt,
           sameLanguage,
           originalAudioB64: audioB64,
-          prefireRecipients: Boolean(sameLanguage),
+          prefireRecipients: Boolean(sameLanguage && prefiredIds.length),
+          prefiredUserIds: sameLanguage ? undefined : prefiredIds,
         });
         void Promise.all(
           deliverUsers.map(async (target) => {
@@ -1400,7 +1409,7 @@ export class TransmissionsService {
   ) {
     void (async () => {
       if (dubbed.length) {
-        void this.dubWalkie(file, transmissionId, payload, speak, voiceGender, dubbed);
+        void this.dubWalkie(file, transmissionId, payload, speak, voiceGender, dubbed, readyCloneId(sender));
       }
       try {
         const storedUrl = await audioUrl;
@@ -1442,6 +1451,7 @@ export class TransmissionsService {
     speak: string,
     voiceGender: "male" | "female" | "child",
     dubbed: { targetId: string; language: string; channelId: string; group: boolean; groupName: string }[],
+    voiceId: string | null = null,
   ) {
     try {
       if (tooShortWalkie(payload.durationMs)) {
@@ -1508,7 +1518,7 @@ export class TransmissionsService {
           return;
         }
         if (language !== speak) senderLines.push(line);
-        const spoken = await this.tts.speakBytes(line, language, null, voiceGender, {
+        const spoken = await this.tts.speakBytes(line, language, voiceId, voiceGender, {
           allowEleven: true,
           preferEleven: true,
           timeoutMs: 12000,
@@ -1681,10 +1691,7 @@ export class TransmissionsService {
   }) {
     const spoken: { startMs: number; endMs: number; tts: Buffer }[] = [];
     const lines: string[] = [];
-    const cloned =
-      opts.sender.plan === "PLUS" && opts.sender.elevenVoiceId && !opts.sender.elevenVoiceId.startsWith("mock-")
-        ? opts.sender.elevenVoiceId
-        : null;
+    const cloned = readyCloneId(opts.sender);
     for (const segment of opts.align.segments) {
       const translated = await this.translate.translate(
         segment.text,
@@ -1724,10 +1731,7 @@ export class TransmissionsService {
     sender: User;
   }) {
     const spoken: { startMs: number; endMs: number; tts: Buffer }[] = [];
-    const cloned =
-      opts.sender.plan === "PLUS" && opts.sender.elevenVoiceId && !opts.sender.elevenVoiceId.startsWith("mock-")
-        ? opts.sender.elevenVoiceId
-        : null;
+    const cloned = readyCloneId(opts.sender);
     for (const segment of opts.align.segments) {
       const translated = await this.translate.translate(segment.text, opts.sourceLang, opts.language, [], false);
       const line = (translated.text || "").trim();
@@ -1766,8 +1770,10 @@ export class TransmissionsService {
       clientRelease?: number;
       sameLanguage?: boolean;
       originalAudioB64?: string;
-      /** Same-lang voice already socket-emitted to recipients — finish must not re-emit. */
+      /** Same-lang voice already socket-emitted to every same-language recipient — finish must not re-emit. */
       prefireRecipients?: boolean;
+      /** Mixed send: only these listeners already received the original. */
+      prefiredUserIds?: string[];
     } = {},
   ) {
     const textOnly = Boolean(opts.textOnly || !transmission.originalAudioUrl);
@@ -1780,6 +1786,7 @@ export class TransmissionsService {
           : "walkie";
     const originalAudioB64 = (opts.originalAudioB64 || "").trim();
     const prefireRecipients = Boolean(opts.prefireRecipients);
+    const prefiredIds = new Set(opts.prefiredUserIds || []);
     const ttsB64ByLang: Record<string, string> = {};
     try {
       const speakerLang = sender.speakLang || sender.listenLang;
@@ -2079,7 +2086,7 @@ export class TransmissionsService {
           continue;
         }
         // Same-lang voice already prefired with original audio — do not emit twice.
-        if (prefireRecipients && delivery === "voice") continue;
+        if (delivery === "voice" && (prefireRecipients || prefiredIds.has(target.userId))) continue;
         emitTarget(target, transmission.originalAudioUrl, true);
       }
       if (sameTargets.length) {
@@ -2156,10 +2163,7 @@ export class TransmissionsService {
               ttsByLang[language] = null;
               return;
             }
-            const clonedVoice =
-              sender.plan === "PLUS" && sender.elevenVoiceId && !sender.elevenVoiceId.startsWith("mock-")
-                ? sender.elevenVoiceId
-                : null;
+            const clonedVoice = readyCloneId(sender);
             const spoken = await this.tts.speakBytes(
               byLang[language],
               language,

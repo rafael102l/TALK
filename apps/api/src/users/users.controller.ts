@@ -73,6 +73,11 @@ export class UsersController {
     return this.users.cloneVoice(user, file);
   }
 
+  @Post("me/voice-preview")
+  voicePreview(@CurrentUser() user: User) {
+    return this.users.voicePreview(user);
+  }
+
   @Post("me/avatar")
   @UseInterceptors(FileInterceptor("photo", { storage: memoryStorage(), limits: { fileSize: 5 * 1024 * 1024 } }))
   avatar(@CurrentUser() user: User, @UploadedFile() file: Express.Multer.File) {

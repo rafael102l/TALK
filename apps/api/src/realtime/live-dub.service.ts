@@ -18,6 +18,8 @@ type Press = {
   speakerId: string;
   speakLang: string;
   speakerGender: VoiceGender;
+  /** Sender's approved clone. Empty means the stock voice of speakerGender. */
+  speakerVoiceId: string | null;
   /** Set from the phone's PTT payload. The database must not replace it. */
   genderFromClient: boolean;
   /** The phone's speak language. The database must not replace it. */
@@ -123,6 +125,7 @@ export class LiveDubService {
         speakerId,
         speakLang: "",
         speakerGender: "male",
+        speakerVoiceId: null,
         previewStt: "",
         previewBytes: 0,
         previewJob: null,
@@ -271,6 +274,13 @@ export class LiveDubService {
       ? press.speakLang
       : langOf(speaker?.speakLang || speaker?.listenLang);
     const speakerGender = press.genderFromClient ? press.speakerGender : genderOf(speaker?.voiceGender);
+    press.speakerVoiceId =
+      speaker?.plan === "PLUS" &&
+      speaker.voiceCloneStatus === "READY" &&
+      speaker.elevenVoiceId &&
+      !speaker.elevenVoiceId.startsWith("mock-")
+        ? speaker.elevenVoiceId
+        : null;
     const relay = new Set<string>();
     const dub: Ear[] = [];
     for (const id of targetIds) {
@@ -506,7 +516,7 @@ export class LiveDubService {
   private async deliver(press: Press, ears: Ear[], seq: number, listenLang: string, line: string, sttText = "") {
     const spoken = usableSpeech(line === "[unclear]" ? "" : line);
     if (!spoken || isHallucination(spoken) || isStutterGarbage(spoken)) return;
-    const saved = await this.tts.speak(spoken, listenLang, null, press.speakerGender, {
+    const saved = await this.tts.speak(spoken, listenLang, press.speakerVoiceId, press.speakerGender, {
       allowEleven: true,
       preferEleven: true,
       timeoutMs: 12000,
