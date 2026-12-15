@@ -9,7 +9,7 @@ import { speechSpans } from "./speech-span";
 import { usableSpeech, type SttService } from "./stt.service";
 
 const exec = promisify(execFile);
-const require = createRequire(__filename);
+const loadModule = createRequire(__filename);
 
 export type VoiceSegment = { startMs: number; endMs: number; text: string };
 
@@ -25,13 +25,13 @@ function ffmpegBin() {
   const fromEnv = process.env.FFMPEG_BIN;
   if (fromEnv) found.push(fromEnv);
   try {
-    const installed = require("@ffmpeg-installer/ffmpeg") as { path?: string };
+    const installed = loadModule("@ffmpeg-installer/ffmpeg") as { path?: string };
     if (installed?.path) found.push(installed.path);
   } catch {
     /* installed from the npm package on the server; no separate download */
   }
   try {
-    const bin = require("ffmpeg-static") as string | null;
+    const bin = loadModule("ffmpeg-static") as string | null;
     if (bin) found.push(bin);
   } catch {
     /* older installs kept this package */
