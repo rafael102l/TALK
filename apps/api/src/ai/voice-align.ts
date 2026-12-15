@@ -183,7 +183,16 @@ async function backgroundBed(samples: Float32Array, depth = 0.94) {
   return withRnnoise(() => pullSpeech(samples, depth));
 }
 
+/** Video dub only. The spoken voice is taken out; street, music, and room stay. */
+async function dubBackground(samples: Float32Array) {
+  return withRnnoise(async () => cancelVoice(samples, await readSpeech(samples)));
+}
+
 async function pullSpeech(samples: Float32Array, depth = 0.94) {
+  return subtractSpeech(samples, await readSpeech(samples), depth);
+}
+
+async function readSpeech(samples: Float32Array) {
   const mod = await loadRnnoise();
   const frame = 480;
   const state = mod._rnnoise_create(0);
@@ -202,7 +211,25 @@ async function pullSpeech(samples: Float32Array, depth = 0.94) {
     mod._free(ptr);
     mod._rnnoise_destroy(state);
   }
-  return subtractSpeech(samples, speech, depth);
+  return speech;
+}
+
+/** Remove the voice that matches the speech estimate. Background that does not match stays. */
+function cancelVoice(original: Float32Array, speech: Float32Array) {
+  const out = new Float32Array(original.length);
+  const frame = 480;
+  for (let i = 0; i < original.length; i += frame) {
+    const end = Math.min(original.length, i + frame);
+    let speechEnergy = 0;
+    let dot = 0;
+    for (let n = i; n < end; n++) {
+      speechEnergy += speech[n] * speech[n];
+      dot += original[n] * speech[n];
+    }
+    const scale = speechEnergy > 1e-6 ? Math.max(0, Math.min(8, dot / speechEnergy)) : 0;
+    for (let n = i; n < end; n++) out[n] = original[n] - speech[n] * scale;
+  }
+  return out;
 }
 
 function subtractSpeech(original: Float32Array, speech: Float32Array, depth = 0.94) {
@@ -522,7 +549,7 @@ async function overlayVoiceTimeline(
     await writeFile(input, original);
     const raw = await decodeF32(input, rawPath);
     if (raw.length < 4800) return null;
-    const cleaned = await backgroundBed(raw, contain ? 1 : 0.94);
+    const cleaned = contain ? await dubBackground(raw) : await backgroundBed(raw, 0.94);
     let bed = new Float32Array(raw);
     const rate = 48000;
     for (const piece of pieces) {
