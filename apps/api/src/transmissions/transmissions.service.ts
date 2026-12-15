@@ -610,7 +610,8 @@ export class TransmissionsService {
   /**
    * Cross-language video and video notes. The picture is copied. The soundtrack
    * keeps the background, and a longer translation starts earlier so it ends
-   * with the picture. Failure sends the original file.
+   * with the picture. The whole clip is transcribed. A failed step is tried
+   * again. The original soundtrack goes out only when the clip has no speech.
    */
   private async dubChatVideo(opts: {
     transmissionId: string;
@@ -694,6 +695,7 @@ export class TransmissionsService {
         );
       }
     };
+    const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
     const groups = new Map<string, { id: string; userId: string; language: string }[]>();
     for (const target of opts.targets) {
       const list = groups.get(target.language) || [];
@@ -703,97 +705,134 @@ export class TransmissionsService {
     let extracted: { audio: Buffer; durationMs: number; ext: string } | null = null;
     let align: VoiceAlign | null = null;
     const videoFile = this.storage.absolutePath(opts.videoPath);
-    try {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      if (attempt) await pause(700 * attempt);
       if (!existsSync(videoFile)) {
-        this.logger.warn(`Video file missing ${opts.transmissionId} ${videoFile}`);
+        this.logger.warn(`Video file missing ${opts.transmissionId} ${videoFile} attempt=${attempt + 1}`);
+        continue;
       }
-      extracted = await extractVideoAudio(videoFile);
-      if (extracted?.audio.length) {
-        const ext = extracted.ext || "wav";
-        const mime = ext === "wav" ? "audio/wav" : "audio/mp4";
-        align = await hearAlignedVoice(this.stt, extracted.audio, ext, mime, speak);
-        if (!align?.segments.length) {
-          const heard = await this.stt.transcribeBytes(
-            extracted.audio,
-            speak,
-            mime,
-            ext,
-          ).catch(() => ({ text: "", lang: speak }));
-          const text = usableSpeech(heard.text || "");
-          const picture = extracted.durationMs || opts.durationMs;
-          if (text && picture >= 400 && !isHallucination(text) && !isStutterGarbage(text)) {
-            align = {
-              text,
-              lang: speak,
-              totalMs: picture,
-              segments: [{ startMs: 0, endMs: picture, text }],
-            };
-          }
-        }
+      const pulled = await extractVideoAudio(videoFile);
+      if (!pulled?.audio.length) {
+        this.logger.warn(`Video extract empty ${opts.transmissionId} attempt=${attempt + 1}`);
+        continue;
       }
-    } catch (error) {
-      this.logger.warn(`Video hear ${opts.transmissionId}: ${(error as Error).message}`);
+      extracted = pulled;
+      const ext = pulled.ext || "wav";
+      const mime = ext === "wav" ? "audio/wav" : "audio/mp4";
+      const picture = pulled.durationMs || opts.durationMs;
+      const [timed, heard] = await Promise.all([
+        hearAlignedVoice(this.stt, pulled.audio, ext, mime, speak).catch((error: Error) => {
+          this.logger.warn(`Video align ${opts.transmissionId}: ${error.message}`);
+          return null;
+        }),
+        this.stt.transcribeBytes(pulled.audio, speak, mime, ext).catch((error: Error) => {
+          this.logger.warn(`Video stt ${opts.transmissionId} attempt=${attempt + 1}: ${error.message}`);
+          return null;
+        }),
+      ]);
+      const text = usableSpeech(heard?.text || "");
+      const whole = text && picture >= 400 && !isHallucination(text) && !isStutterGarbage(text) ? text : "";
+      if (whole) {
+        const joined = timed?.segments.length ? timed.segments.map((segment) => segment.text).join(" ") : "";
+        align =
+          timed?.segments.length && joined.length >= whole.length * 0.6
+            ? { ...timed, text: joined }
+            : {
+                text: whole,
+                lang: speak,
+                totalMs: picture,
+                segments: [{ startMs: 0, endMs: picture, text: whole }],
+              };
+        break;
+      }
+      if (timed?.segments.length) {
+        align = timed;
+        break;
+      }
     }
     const pictureMs = extracted?.durationMs || opts.durationMs;
+    const speech = align?.segments.map((segment) => segment.text).join(" ") || "";
     this.logger.log(
-      `Video dub ${opts.transmissionId} speak=${speak} hear=${opts.targets.map((row) => row.language).join(",") || "-"} segments=${align?.segments.length || 0} audio=${extracted?.audio.length || 0}`,
+      `Video dub ${opts.transmissionId} speak=${speak} hear=${opts.targets.map((row) => row.language).join(",") || "-"} segments=${align?.segments.length || 0} audio=${extracted?.audio.length || 0} speech=${speech.length}`,
     );
-    if (!extracted?.audio.length || !align?.segments.length || pictureMs < 400) {
-      this.logger.warn(`Video dub keep original ${opts.transmissionId} speak=${speak}`);
-      deliver(opts.targets, originalUrl, opts.mediaBytes);
+    if (!extracted?.audio.length || pictureMs < 400) {
+      this.logger.warn(`Video dub unfinished ${opts.transmissionId} speak=${speak} reason=extract`);
       return;
     }
-    for (const [language, rows] of groups) {
-      try {
-        const hear = language.trim().slice(0, 2).toLowerCase();
-        const mixed = await this.placeVideoTranslation({
-          audio: extracted.audio,
-          audioExt: extracted.ext || "wav",
-          durationMs: pictureMs,
-          align,
-          sourceLang: speak,
-          language: hear,
-          voiceGender: opts.voiceGender,
-          sender: opts.sender,
-        });
-        let soundtrack = mixed?.audio;
-        if (!soundtrack?.length) {
-          const line = align.segments.map((segment) => segment.text).join(" ");
-          const translated = await this.translate.translate(line, speak, hear, [], false);
-          const said = usableSpeech(translated.text || "");
-          if (said) {
-            soundtrack =
-              (await this.tts.speakBytes(said, hear, readyCloneId(opts.sender), opts.voiceGender, {
-                allowEleven: true,
-                preferEleven: true,
-                timeoutMs: 8000,
-              })) || undefined;
-          }
-        }
-        const video = soundtrack?.length
-          ? await muxVideoKeepPicture(this.storage.absolutePath(opts.videoPath), soundtrack, pictureMs)
-          : null;
-        if (!video?.length) {
-          this.logger.warn(`Video dub mux failed ${opts.transmissionId} ${hear}`);
-          deliver(rows, originalUrl, opts.mediaBytes);
-          continue;
-        }
-        const saved = await this.storage.save(video, "mp4", "renders");
+    if (!align?.segments.length) {
+      this.logger.warn(`Video dub no speech ${opts.transmissionId} speak=${speak}`);
+      for (const [language, rows] of groups) {
         await this.prisma.transmissionRender.upsert({
           where: { transmissionId_language: { transmissionId: opts.transmissionId, language } },
           create: {
             transmissionId: opts.transmissionId,
             language,
-            audioUrl: saved,
+            audioUrl: opts.videoPath,
             translatedText: opts.caption || null,
           },
-          update: { audioUrl: saved, translatedText: opts.caption || null },
+          update: { audioUrl: opts.videoPath, translatedText: opts.caption || null },
         });
-        deliver(rows, this.storage.publicUrl(saved), video.length);
-      } catch (error) {
-        this.logger.warn(`Video dub ${opts.transmissionId} ${language}: ${(error as Error).message}`);
         deliver(rows, originalUrl, opts.mediaBytes);
       }
+      return;
+    }
+    for (const [language, rows] of groups) {
+      const hear = language.trim().slice(0, 2).toLowerCase();
+      let delivered = false;
+      for (let attempt = 0; attempt < 3 && !delivered; attempt++) {
+        if (attempt) await pause(700 * attempt);
+        try {
+          const mixed = await this.placeVideoTranslation({
+            audio: extracted.audio,
+            audioExt: extracted.ext || "wav",
+            durationMs: pictureMs,
+            align,
+            sourceLang: speak,
+            language: hear,
+            voiceGender: opts.voiceGender,
+            sender: opts.sender,
+          });
+          let soundtrack = mixed?.audio;
+          if (!soundtrack?.length) {
+            const line = align.segments.map((segment) => segment.text).join(" ");
+            const translated = await this.translate.translate(line, speak, hear, [], false);
+            const said = usableSpeech(translated.text || "");
+            if (said) {
+              soundtrack =
+                (await this.tts.speakBytes(said, hear, readyCloneId(opts.sender), opts.voiceGender, {
+                  allowEleven: true,
+                  preferEleven: true,
+                  timeoutMs: 8000,
+                })) || undefined;
+            }
+          }
+          const video = soundtrack?.length
+            ? await muxVideoKeepPicture(this.storage.absolutePath(opts.videoPath), soundtrack, pictureMs)
+            : null;
+          if (!video?.length) {
+            this.logger.warn(`Video dub mux failed ${opts.transmissionId} ${hear} attempt=${attempt + 1}`);
+            continue;
+          }
+          const saved = await this.storage.save(video, "mp4", "renders");
+          await this.prisma.transmissionRender.upsert({
+            where: { transmissionId_language: { transmissionId: opts.transmissionId, language } },
+            create: {
+              transmissionId: opts.transmissionId,
+              language,
+              audioUrl: saved,
+              translatedText: opts.caption || null,
+            },
+            update: { audioUrl: saved, translatedText: opts.caption || null },
+          });
+          deliver(rows, this.storage.publicUrl(saved), video.length);
+          delivered = true;
+        } catch (error) {
+          this.logger.warn(
+            `Video dub ${opts.transmissionId} ${language} attempt=${attempt + 1}: ${(error as Error).message}`,
+          );
+        }
+      }
+      if (!delivered) this.logger.warn(`Video dub unfinished ${opts.transmissionId} ${hear} reason=soundtrack`);
     }
   }
 
@@ -2550,15 +2589,14 @@ export class TransmissionsService {
       const videoCross = kind === "video" && Boolean(speakerCode && hearCode && speakerCode !== hearCode);
       const langRender =
         tx.renders.find((item) => item.language === listenLang || langCode(item.language) === hearCode) ?? tx.renders[0];
-      const videoFresh = Date.now() - tx.createdAt.getTime() < 180_000;
       // Walkie replies: play in the listener's language (TTS) when languages differ.
+      // A cross-language video plays the saved render. That render is the dubbed
+      // file, or the original only after the clip was heard and had no speech.
       const audioUrl =
         kind === "video"
           ? publicMedia(
               this.storage,
-              videoCross
-                ? langRender?.audioUrl || (videoFresh ? null : tx.originalAudioUrl)
-                : langRender?.audioUrl || tx.originalAudioUrl,
+              videoCross ? langRender?.audioUrl || null : langRender?.audioUrl || tx.originalAudioUrl,
             )
           : kind === "walkie" && !sameLang
             ? publicMedia(this.storage, langRender?.audioUrl)

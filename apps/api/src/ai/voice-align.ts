@@ -418,19 +418,28 @@ async function pullVideoTrack(videoPath: string, durationMs: number, outName: st
   }
 }
 
-/** Audio track only. The picture bytes are not decoded. */
+/** Audio track only. The picture bytes are not decoded. A header with no samples is a failed pull. */
 export async function extractVideoAudio(videoPath: string) {
   const durationMs = await probeDurationMs(videoPath);
   const wav = await pullVideoTrack(videoPath, durationMs, "a.wav", ["-vn", "-map", "0:a:0?", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le"]);
-  if (wav) return wav;
-  return pullVideoTrack(videoPath, durationMs, "a.m4a", ["-vn", "-ac", "1", "-c:a", "aac", "-b:a", "96k"]);
+  if (wav && wav.audio.length > 1000) return wav;
+  const aac = await pullVideoTrack(videoPath, durationMs, "a.m4a", ["-vn", "-ac", "1", "-c:a", "aac", "-b:a", "96k"]);
+  if (aac && aac.audio.length > 500) return aac;
+  return null;
+}
+
+function soundtrackName(audio: Buffer) {
+  if (audio.length >= 12 && audio.toString("ascii", 0, 4) === "RIFF") return "a.wav";
+  if (audio.length >= 8 && audio.toString("ascii", 4, 8) === "ftyp") return "a.m4a";
+  if (audio.length >= 3 && (audio.toString("ascii", 0, 3) === "ID3" || (audio[0] === 0xff && (audio[1] & 0xe0) === 0xe0))) return "a.mp3";
+  return "a.m4a";
 }
 
 /** Put a new soundtrack on the video. The picture stream is copied. */
 export async function muxVideoKeepPicture(videoPath: string, audio: Buffer, durationMs: number) {
   const dir = await mkdtemp(join(tmpdir(), "talk-mux-"));
   try {
-    const audioName = audio.length > 3 && (audio.subarray(0, 3).toString() === "ID3" || audio[0] === 0xff) ? "a.mp3" : "a.m4a";
+    const audioName = soundtrackName(audio);
     const audioPath = join(dir, audioName);
     const out = join(dir, "out.mp4");
     await writeFile(audioPath, audio);
