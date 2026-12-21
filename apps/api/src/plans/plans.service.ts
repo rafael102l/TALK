@@ -61,8 +61,7 @@ export class PlansService {
     const body: Record<string, unknown> = {
       TerminalNumber: cfg.terminal,
       ApiName: cfg.apiName,
-      ...(cfg.apiPassword ? { ApiPassword: cfg.apiPassword } : {}),
-      Operation: "ChargeOnly",
+      Operation: "ChargeAndCreateToken",
       Amount: amount,
       ISOCoinId: 1,
       Language: cardcomLang(user.speakLang || user.listenLang),
@@ -77,6 +76,7 @@ export class PlansService {
         IsHideCardOwnerIdentityNumber: true,
       },
       AdvancedDefinition: {
+        ...(cfg.apiPassword ? { ApiPassword: cfg.apiPassword } : {}),
         MaxNumOfPayments: 1,
         MinNumOfPayments: 1,
         ISOCoinName: "ILS",
@@ -89,7 +89,6 @@ export class PlansService {
       created = await this.cardcomPost("https://secure.cardcom.solutions/api/v11/LowProfile/Create", {
         TerminalNumber: cfg.terminal,
         ApiName: cfg.apiName,
-        ...(cfg.apiPassword ? { ApiPassword: cfg.apiPassword } : {}),
         Operation: "ChargeOnly",
         Amount: amount,
         ISOCoinId: 1,
