@@ -51,6 +51,11 @@ model User {
   elevenVoiceId    String?
   voiceCloneStatus VoiceCloneStatus @default(NONE)
   plan             AccountPlan      @default(FREE)
+  /** TalkHim+ tier: free | premium | vip | business. PLUS stays as a legacy VIP flag. */
+  planTier         String           @default("free")
+  planPaidUntil    DateTime?
+  planPayId        String?
+  planLowProfileId String?
   expoPushToken    String?
   /** Android FCM token for lock-screen / killed-app incoming calls. */
   fcmToken         String?
@@ -123,6 +128,8 @@ model BusinessProfile {
 model PttQuota {
   userId    String   @id
   credits   Int      @default(3)
+  monthKey  String   @default("")
+  monthUsed Int      @default(0)
   updatedAt DateTime @updatedAt
   user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
 }

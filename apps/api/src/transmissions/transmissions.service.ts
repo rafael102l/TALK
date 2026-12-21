@@ -30,6 +30,7 @@ import {
 import { TranslateService } from "../ai/translate.service";
 import { TtsService } from "../ai/tts.service";
 import { readyCloneId } from "../ai/voice-clone.service";
+import { canSendTranslatedVideo, hearsClearVoice, receiveMode } from "../plans/plan";
 import { ChannelsService } from "../channels/channels.service";
 import { ContactsService } from "../contacts/contacts.service";
 import { PrismaService } from "../prisma/prisma.service";
@@ -288,7 +289,7 @@ export class TransmissionsService {
         senderName: sender.displayName || sender.phoneE164,
         language: speakerLang,
         speakLang: speakerLang,
-        mode: sender.plan === "PLUS" ? "plus" : "free",
+        mode: receiveMode(sender),
         audioUrl: publicAudio,
         originalText: null,
         translatedText: null,
@@ -353,7 +354,7 @@ export class TransmissionsService {
           senderName: sender.displayName || sender.phoneE164,
           language: hear || speak || speakerLang,
           speakLang: speakerLang,
-          mode: sender.plan === "PLUS" ? "plus" : "free",
+          mode: receiveMode(sender),
           audioUrl: publicAudio,
           ...(originalB64 ? { audioB64: originalB64 } : {}),
           originalText: null,
@@ -507,7 +508,7 @@ export class TransmissionsService {
       .trim()
       .slice(0, 2)
       .toLowerCase();
-    const crossVideo = kind === "video"
+    const crossVideo = kind === "video" && canSendTranslatedVideo(liveSender)
       ? transmission.targets.filter((target) => {
           const hear = String(target.language || "")
             .trim()
@@ -526,7 +527,7 @@ export class TransmissionsService {
         senderName: sender.displayName || sender.phoneE164,
         language: target.language,
         speakLang: sender.speakLang || sender.listenLang,
-        mode: sender.plan === "PLUS" ? "plus" : "free",
+        mode: receiveMode(sender),
         audioUrl: mediaUrl,
         originalText: quoted.text || "",
         translatedText: quoted.text || "",
@@ -648,7 +649,7 @@ export class TransmissionsService {
           senderName: opts.sender.displayName || opts.sender.phoneE164,
           language: target.language,
           speakLang: speak,
-          mode: opts.sender.plan === "PLUS" ? "plus" : "free",
+          mode: receiveMode(opts.sender),
           audioUrl,
           originalText: opts.caption,
           translatedText: opts.caption,
@@ -899,7 +900,7 @@ export class TransmissionsService {
       senderName: sender.displayName || sender.phoneE164,
       language: speakerLang,
       speakLang: speakerLang,
-      mode: sender.plan === "PLUS" ? "plus" : "free",
+          mode: receiveMode(sender),
       audioUrl: "",
       originalText: null,
       translatedText: null,
@@ -1107,7 +1108,7 @@ export class TransmissionsService {
       senderName: sender.displayName || sender.phoneE164,
       language: lang,
       speakLang: lang,
-      mode: sender.plan === "PLUS" ? "plus" : "free",
+          mode: receiveMode(sender),
       audioUrl: "",
       originalText: "",
       translatedText: "",
@@ -1380,7 +1381,7 @@ export class TransmissionsService {
       senderName: sender.displayName || sender.phoneE164,
       language: lang,
       speakLang: lang,
-      mode: sender.plan === "PLUS" ? "plus" : "free",
+          mode: receiveMode(sender),
       audioUrl: audioUrl ? this.storage.publicUrl(audioUrl) : "",
       originalText: "",
       translatedText: "",
@@ -1902,7 +1903,7 @@ export class TransmissionsService {
         }),
         this.prisma.user.findMany({
           where: { id: { in: [sender.id, ...transmission.targets.map((t) => t.userId)] } },
-          select: { id: true, displayName: true, plan: true, avatarUrl: true, voiceGender: true, phoneE164: true },
+          select: { id: true, displayName: true, plan: true, planTier: true, planPaidUntil: true, avatarUrl: true, voiceGender: true, phoneE164: true },
         }),
         this.presence.isOnline(sender.id),
       ]);
@@ -2029,7 +2030,7 @@ export class TransmissionsService {
       const keepNames = textOnly
         ? people.map((p) => p.displayName).filter((name) => name && !/^(מנהל|admin|manager)$/i.test(name))
         : [];
-      const planById = new Map(people.map((p) => [p.id, p.plan === "PLUS" ? "PLUS" : "FREE"] as const));
+      const planById = new Map(people.map((p) => [p.id, hearsClearVoice(p) ? "PLUS" : "FREE"] as const));
       const byLang: Record<string, string> = { [sourceLang]: originalText };
       const voiceGender =
         sender.voiceGender === "female" || sender.voiceGender === "child" ? sender.voiceGender : "male";
@@ -2051,7 +2052,7 @@ export class TransmissionsService {
       const incomingByOwner = new Map(incomingRows.map((row) => [row.ownerId, row]));
       const senderPublic = toPublicUser(sender);
       const originalAudio = textOnly ? null : this.storage.publicUrl(transmission.originalAudioUrl);
-      const senderMode = sender.plan === "PLUS" ? "plus" : "free";
+      const senderMode = receiveMode(sender);
       const deliveredJobs: Promise<void>[] = [];
       const channelRow = await this.prisma.channel.findUnique({
         where: { id: transmission.channelId },
@@ -2809,7 +2810,7 @@ export class TransmissionsService {
         senderName: tx.sender.displayName || tx.sender.phoneE164,
         language: row.language,
         speakLang: sourceLang,
-        mode: user.plan === "PLUS" ? "plus" : "free",
+        mode: receiveMode(user),
         audioUrl,
         originalText: quoted.text || tx.originalText,
         translatedText: sameLang ? quoted.text || tx.originalText : langRender?.translatedText || "",

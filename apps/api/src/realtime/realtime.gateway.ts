@@ -23,6 +23,7 @@ import { FloorService } from "./floor.service";
 import { PresenceService } from "./presence.service";
 import { PushService } from "../push/push.service";
 import { BusinessService } from "../business/business.service";
+import { receiveMode } from "../plans/plan";
 import { APP_NAME_EN, notifyChrome } from "../i18n/notifyChrome";
 import { tooShortWalkie } from "../ai/stt.service";
 
@@ -189,7 +190,7 @@ export class RealtimeGateway implements OnGatewayConnection, OnGatewayDisconnect
         senderName: sender.displayName || tx.sender.phoneE164,
         language: hear,
         speakLang: sourceLang,
-        mode: sender.plan === "PLUS" ? "plus" : "free",
+        mode: receiveMode(sender),
         audioUrl,
         originalText: tx.originalText || "",
         translatedText: sameLang ? tx.originalText || "" : render?.translatedText || "",
@@ -285,7 +286,7 @@ export class RealtimeGateway implements OnGatewayConnection, OnGatewayDisconnect
         senderName: sender.displayName || tx.sender.phoneE164,
         language: hear,
         speakLang: sourceLang,
-        mode: sender.plan === "PLUS" ? "plus" : "free",
+        mode: receiveMode(sender),
         audioUrl: voiceAudio,
         originalText: tx.originalText || "",
         translatedText: sameLang ? tx.originalText || "" : render?.translatedText || tx.originalText || "",

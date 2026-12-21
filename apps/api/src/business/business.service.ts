@@ -319,7 +319,10 @@ export class BusinessService implements OnModuleInit {
       const ok = await this.chargeToken(row);
       if (!ok) {
         await this.prisma.businessProfile.update({ where: { userId: row.userId }, data: { status: "LAPSED" } });
-        await this.prisma.user.update({ where: { id: row.userId }, data: { businessPaidUntil: null } });
+        await this.prisma.user.update({
+          where: { id: row.userId },
+          data: { businessPaidUntil: null, planTier: "free", planPaidUntil: null },
+        });
         forgetUser(row.userId);
       }
     }
@@ -395,7 +398,10 @@ export class BusinessService implements OnModuleInit {
         ...(year ? { cardYear: year } : {}),
       },
     });
-    await this.prisma.user.update({ where: { id: userId }, data: { businessPaidUntil: paidUntil } });
+    await this.prisma.user.update({
+      where: { id: userId },
+      data: { businessPaidUntil: paidUntil, planTier: "business", planPaidUntil: paidUntil, accountKind: "business" },
+    });
     forgetUser(userId);
     this.liveAt = 0;
   }

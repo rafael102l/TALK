@@ -1,5 +1,6 @@
 import { Injectable, Logger } from "@nestjs/common";
 import { readFile } from "fs/promises";
+import { usesOwnVoice } from "../plans/plan";
 
 @Injectable()
 export class VoiceCloneService {
@@ -32,9 +33,15 @@ export class VoiceCloneService {
 
 /** The sender's own voice, only after a sample was approved and the plan includes it. */
 export function readyCloneId(
-  user: { plan?: string | null; voiceCloneStatus?: string | null; elevenVoiceId?: string | null } | null | undefined,
+  user: {
+    plan?: string | null;
+    planTier?: string | null;
+    planPaidUntil?: Date | string | null;
+    voiceCloneStatus?: string | null;
+    elevenVoiceId?: string | null;
+  } | null | undefined,
 ) {
   const id = user?.elevenVoiceId || "";
-  if (user?.plan === "PLUS" && user.voiceCloneStatus === "READY" && id && !id.startsWith("mock-")) return id;
+  if (usesOwnVoice(user) && user?.voiceCloneStatus === "READY" && id && !id.startsWith("mock-")) return id;
   return null;
 }

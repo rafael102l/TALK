@@ -50,6 +50,12 @@ export class PrismaService extends PrismaClient implements OnModuleInit, OnModul
       await this.$executeRawUnsafe(`ALTER TABLE "User" ADD COLUMN IF NOT EXISTS "accountKind" TEXT NOT NULL DEFAULT 'private'`);
       await this.$executeRawUnsafe(`ALTER TABLE "User" ADD COLUMN IF NOT EXISTS "businessPaidUntil" TIMESTAMP(3)`);
       await this.$executeRawUnsafe(`ALTER TABLE "User" ADD COLUMN IF NOT EXISTS "businessReady" BOOLEAN NOT NULL DEFAULT false`);
+      await this.$executeRawUnsafe(`ALTER TABLE "User" ADD COLUMN IF NOT EXISTS "planTier" TEXT NOT NULL DEFAULT 'free'`);
+      await this.$executeRawUnsafe(`ALTER TABLE "User" ADD COLUMN IF NOT EXISTS "planPaidUntil" TIMESTAMP(3)`);
+      await this.$executeRawUnsafe(`ALTER TABLE "User" ADD COLUMN IF NOT EXISTS "planPayId" TEXT`);
+      await this.$executeRawUnsafe(`ALTER TABLE "User" ADD COLUMN IF NOT EXISTS "planLowProfileId" TEXT`);
+      await this.$executeRawUnsafe(`ALTER TABLE "PttQuota" ADD COLUMN IF NOT EXISTS "monthKey" TEXT NOT NULL DEFAULT ''`);
+      await this.$executeRawUnsafe(`ALTER TABLE "PttQuota" ADD COLUMN IF NOT EXISTS "monthUsed" INTEGER NOT NULL DEFAULT 0`);
       await this.$executeRawUnsafe(`
         CREATE TABLE IF NOT EXISTS "BusinessWebCode" (
           "code" TEXT PRIMARY KEY,

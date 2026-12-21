@@ -1,6 +1,7 @@
 import type { LanguageCode } from "./languages";
 export type VoiceCloneStatus = "NONE" | "PENDING" | "READY" | "FAILED";
 export type AccountPlan = "FREE" | "PLUS";
+export type TalkHimTier = "free" | "premium" | "vip" | "business";
 export type ChannelType = "DIRECT" | "GROUP" | "BROADCAST";
 export type TransmissionStatus = "UPLOADING" | "PROCESSING" | "READY" | "FAILED";
 export type VoiceGender = "male" | "female" | "child";
@@ -16,6 +17,8 @@ export type PublicUser = {
     voiceGender: VoiceGender;
     voiceCloneStatus: VoiceCloneStatus;
     plan: AccountPlan;
+    planTier?: TalkHimTier;
+    planPaidUntil?: string | null;
     createdAt: string;
 };
 export type DeviceTransferChallenge = {

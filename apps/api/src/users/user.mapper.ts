@@ -1,6 +1,7 @@
 import { User } from "@prisma/client";
 import { isLanguageCode, PublicUser } from "@talk/shared";
 import { currentLanBase } from "../lan-base";
+import { talkHimTier } from "../plans/plan";
 
 function mediaUrl(path?: string | null) {
   if (!path) return null;
@@ -20,7 +21,9 @@ export function toPublicUser(user: User): PublicUser {
     voiceGender:
       user.voiceGender === "female" || user.voiceGender === "child" ? user.voiceGender : "male",
     voiceCloneStatus: user.voiceCloneStatus,
-    plan: user.plan === "PLUS" ? "PLUS" : "FREE",
+    plan: talkHimTier(user) !== "free" || user.plan === "PLUS" ? "PLUS" : "FREE",
+    planTier: talkHimTier(user),
+    planPaidUntil: user.planPaidUntil?.toISOString() ?? null,
     createdAt: user.createdAt.toISOString(),
     mapAge: user.mapAge ?? null,
     mapGender: user.mapGender === "female" || user.mapGender === "male" ? user.mapGender : null,

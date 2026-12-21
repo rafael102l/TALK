@@ -4,6 +4,7 @@ import { SttService, speechTag, MIN_WALKIE_MS, isHallucination, isStutterGarbage
 import { TtsService } from "../ai/tts.service";
 import { PrismaService } from "../prisma/prisma.service";
 import { StorageService } from "../storage/storage.service";
+import { hearsClearVoice, usesOwnVoice } from "../plans/plan";
 
 type Ear = {
   userId: string;
@@ -263,6 +264,8 @@ export class LiveDubService {
         speakLang: true,
         listenLang: true,
         plan: true,
+        planTier: true,
+        planPaidUntil: true,
         elevenVoiceId: true,
         voiceCloneStatus: true,
         voiceGender: true,
@@ -275,8 +278,8 @@ export class LiveDubService {
       : langOf(speaker?.speakLang || speaker?.listenLang);
     const speakerGender = press.genderFromClient ? press.speakerGender : genderOf(speaker?.voiceGender);
     press.speakerVoiceId =
-      speaker?.plan === "PLUS" &&
-      speaker.voiceCloneStatus === "READY" &&
+      usesOwnVoice(speaker) &&
+      speaker?.voiceCloneStatus === "READY" &&
       speaker.elevenVoiceId &&
       !speaker.elevenVoiceId.startsWith("mock-")
         ? speaker.elevenVoiceId
@@ -291,9 +294,9 @@ export class LiveDubService {
         continue;
       }
       if (!listenLang) continue;
-      const plus = row?.plan === "PLUS";
+      const plus = hearsClearVoice(row);
       const voiceId =
-        plus && row?.voiceCloneStatus === "READY" && row.elevenVoiceId && !row.elevenVoiceId.startsWith("mock-")
+        usesOwnVoice(row) && row?.voiceCloneStatus === "READY" && row.elevenVoiceId && !row.elevenVoiceId.startsWith("mock-")
           ? row.elevenVoiceId
           : null;
       dub.push({

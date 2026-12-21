@@ -4,6 +4,7 @@ import { createVerify, randomUUID } from "crypto";
 import { PrismaService } from "../prisma/prisma.service";
 import { RedisService } from "../redis/redis.service";
 import { forgetUser } from "../auth/load-user";
+import { legacyPlusWalkie, monthKeyNow, monthlyTokCap, noAds, talkHimTier } from "../plans/plan";
 
 const FREE_START = 3;
 const REWARD = 3;
@@ -14,7 +15,7 @@ const DIRECT_LIMIT = 10;
 const DIRECT_WINDOW_SEC = 60;
 const ADMOB_KEYS_URL = "https://www.gstatic.com/admob/reward/verifier-keys.json";
 
-type QuotaRow = { userId: string; credits: number };
+type QuotaRow = { userId: string; credits: number; monthKey?: string; monthUsed?: number };
 type LedgerRow = { creditsAfter: number };
 type IntentRow = {
   id: string;
@@ -36,11 +37,19 @@ export class PttQuotaService {
 
   async snapshot(user: User) {
     const quota = await this.ensureQuota(user.id);
+    const tier = talkHimTier(user);
+    const cap = monthlyTokCap(user);
+    const month = await this.monthState(user.id);
+    const credits = cap ? Math.max(0, cap - month.monthUsed) : quota.credits;
     return {
       userId: user.id,
-      plan: user.plan === "PLUS" ? "PLUS" : "FREE",
-      tier: user.plan === "PLUS" ? "premium" : "free",
-      credits: quota.credits,
+      plan: tier !== "free" || user.plan === "PLUS" ? "PLUS" : "FREE",
+      planTier: tier,
+      tier: tier !== "free" ? "premium" : "free",
+      credits,
+      tokCap: cap || null,
+      ads: !noAds(user),
+      unlimited: legacyPlusWalkie(user),
       tokIds: await this.tokIds(user.id),
       mode: TOK_MODE,
       verified: true,
@@ -62,11 +71,16 @@ export class PttQuotaService {
   async consumeTokTok(user: User, toUserId: string) {
     const target = toUserId.trim();
     if (!target) throw new BadRequestException("TOKTOK_TARGET");
-    if (user.plan === "PLUS") return this.snapshot(user);
+    if (legacyPlusWalkie(user)) return this.snapshot(user);
     await this.ensureQuota(user.id);
     const key = `toktok:${target}`;
     const existing = await this.ledger(user.id, key);
     if (existing) return { ...(await this.snapshot(user)), credits: existing.creditsAfter, replayed: true };
+    const cap = monthlyTokCap(user);
+    if (cap) {
+      const credits = await this.consumeMonth(user.id, key, cap);
+      return { ...(await this.snapshot(user)), credits, replayed: false };
+    }
     const credits = await this.applyDelta(user.id, key, "toktok", -1);
     return { ...(await this.snapshot(user)), credits, replayed: false };
   }
@@ -80,7 +94,7 @@ export class PttQuotaService {
     input: { personIds?: string[]; channelIds?: string[]; source?: string },
   ) {
     if (!input.source) return;
-    if (user.plan === "PLUS") return;
+    if (legacyPlusWalkie(user)) return;
     const channelIds = [...new Set((input.channelIds || []).map((id) => String(id || "").trim()).filter(Boolean))];
     for (const channelId of channelIds) {
       const member = await this.prisma.channelMember.findFirst({
@@ -144,7 +158,7 @@ export class PttQuotaService {
   }
 
   async startReward(user: User, idempotencyKey?: string) {
-    if (user.plan === "PLUS") throw new BadRequestException("PTT_QUOTA_PREMIUM");
+    if (noAds(user) || legacyPlusWalkie(user)) throw new BadRequestException("PTT_QUOTA_PREMIUM");
     const key = (idempotencyKey || `reward-${randomUUID()}`).trim();
     const existing = await this.intentByKey(key);
     if (existing && existing.userId !== user.id) throw new ForbiddenException("PTT_REWARD_KEY");
@@ -158,7 +172,7 @@ export class PttQuotaService {
   }
 
   async completeReward(user: User, idempotencyKey: string, testProof?: string) {
-    if (user.plan === "PLUS") return this.snapshot(user);
+    if (noAds(user) || legacyPlusWalkie(user)) return this.snapshot(user);
     const intent = await this.intentByKey(idempotencyKey.trim());
     if (!intent || intent.userId !== user.id) throw new BadRequestException("PTT_REWARD_INTENT");
     const ledger = await this.ledger(user.id, intent.idempotencyKey);
@@ -299,7 +313,7 @@ export class PttQuotaService {
 
   private async ensureQuota(userId: string): Promise<QuotaRow> {
     const rows = await this.prisma.$queryRaw<QuotaRow[]>`
-      SELECT "userId", "credits" FROM "PttQuota" WHERE "userId" = ${userId}
+      SELECT "userId", "credits", "monthKey", "monthUsed" FROM "PttQuota" WHERE "userId" = ${userId}
     `;
     if (!rows[0]) {
       await this.prisma.$executeRaw`
@@ -316,9 +330,56 @@ export class PttQuotaService {
       await this.writeLedger(userId, TOK_INIT, "init", 0, FREE_START);
     }
     const created = await this.prisma.$queryRaw<QuotaRow[]>`
-      SELECT "userId", "credits" FROM "PttQuota" WHERE "userId" = ${userId}
+      SELECT "userId", "credits", "monthKey", "monthUsed" FROM "PttQuota" WHERE "userId" = ${userId}
     `;
     return created[0] || { userId, credits: FREE_START };
+  }
+
+  private async monthState(userId: string) {
+    const key = monthKeyNow();
+    const rows = await this.prisma.$queryRaw<Array<{ monthKey: string; monthUsed: number }>>`
+      SELECT "monthKey", "monthUsed" FROM "PttQuota" WHERE "userId" = ${userId}
+    `;
+    const row = rows[0];
+    if (!row || row.monthKey !== key) {
+      await this.prisma.$executeRaw`
+        UPDATE "PttQuota" SET "monthKey" = ${key}, "monthUsed" = 0, "updatedAt" = CURRENT_TIMESTAMP WHERE "userId" = ${userId}
+      `;
+      return { monthKey: key, monthUsed: 0 };
+    }
+    return { monthKey: row.monthKey, monthUsed: row.monthUsed || 0 };
+  }
+
+  private async consumeMonth(userId: string, idempotencyKey: string, cap: number) {
+    return this.prisma.$transaction(async (tx) => {
+      const existing = await tx.$queryRaw<LedgerRow[]>`
+        SELECT "creditsAfter" FROM "PttQuotaLedger"
+        WHERE "userId" = ${userId} AND "idempotencyKey" = ${idempotencyKey}
+      `;
+      if (existing[0]) return existing[0].creditsAfter;
+      const key = monthKeyNow();
+      await tx.$executeRaw`
+        INSERT INTO "PttQuota" ("userId", "credits", "updatedAt")
+        VALUES (${userId}, ${FREE_START}, CURRENT_TIMESTAMP)
+        ON CONFLICT ("userId") DO NOTHING
+      `;
+      const rows = await tx.$queryRaw<Array<{ monthKey: string; monthUsed: number }>>`
+        SELECT "monthKey", "monthUsed" FROM "PttQuota" WHERE "userId" = ${userId} FOR UPDATE
+      `;
+      const used = rows[0]?.monthKey === key ? rows[0].monthUsed || 0 : 0;
+      if (used >= cap) throw new ForbiddenException("TOKTOK_QUOTA_EMPTY");
+      const nextUsed = used + 1;
+      const left = Math.max(0, cap - nextUsed);
+      await tx.$executeRaw`
+        UPDATE "PttQuota" SET "monthKey" = ${key}, "monthUsed" = ${nextUsed}, "updatedAt" = CURRENT_TIMESTAMP WHERE "userId" = ${userId}
+      `;
+      await tx.$executeRaw`
+        INSERT INTO "PttQuotaLedger" ("id", "userId", "idempotencyKey", "kind", "delta", "creditsAfter", "createdAt")
+        VALUES (${randomUUID()}, ${userId}, ${idempotencyKey}, 'toktok-month', -1, ${left}, CURRENT_TIMESTAMP)
+        ON CONFLICT ("userId", "idempotencyKey") DO NOTHING
+      `;
+      return left;
+    });
   }
 
   private async ledger(userId: string, idempotencyKey: string) {

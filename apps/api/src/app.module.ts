@@ -18,6 +18,7 @@ import { UsersModule } from "./users/users.module";
 import { InvestmentsModule } from "./investments/investments.module";
 import { PttQuotaModule } from "./ptt-quota/ptt-quota.module";
 import { BusinessModule } from "./business/business.module";
+import { PlansModule } from "./plans/plans.module";
 
 @Module({
   imports: [
@@ -37,6 +38,7 @@ import { BusinessModule } from "./business/business.module";
     InvestmentsModule,
     PttQuotaModule,
     BusinessModule,
+    PlansModule,
     AdminModule,
   ],
   controllers: [MetaController, CallsIceController],
