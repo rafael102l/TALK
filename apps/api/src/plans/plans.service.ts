@@ -106,7 +106,11 @@ export class PlansService {
     if (code !== 0 || !url) {
       const desc = String(created.Description || created.description || created.raw || "").trim();
       this.log.warn(`cardcom plan create failed code=${code} desc=${desc}`);
-      throw new BadRequestException(desc ? `לא ניתן לפתוח את דף התשלום כרגע (${code}: ${desc})` : "לא ניתן לפתוח את דף התשלום כרגע");
+      throw new BadRequestException(
+        /650|LowProfile|permission/i.test(desc)
+          ? "קארדקום לא פתח את דף התשלום. במסוף צריך להפעיל את מודול הפרופיל הנמוך."
+          : "לא ניתן לפתוח את דף התשלום כרגע",
+      );
     }
     if (lowProfileId) {
       await this.prisma.user.update({ where: { id: user.id }, data: { planLowProfileId: lowProfileId } });
