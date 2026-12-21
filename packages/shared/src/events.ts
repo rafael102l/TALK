@@ -27,6 +27,8 @@ export const SOCKET_EVENTS = {
   CONTACT_ACCEPTED: "contact:accepted",
   /** Peer changed their profile photo — refresh every surface that shows them. */
   USER_UPDATED: "user:updated",
+  MAP_TOKTOK: "map:toktok",
+  MAP_TOKTOK_ANSWER: "map:toktok-answer",
   /** Group photo / members / name changed. New joiners get this plus GET /channels. */
   CHANNEL_UPDATE: "channel:update",
   /** Previous device must drop auth — another device claimed this phone's session. */

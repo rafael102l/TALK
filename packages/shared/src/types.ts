@@ -21,6 +21,53 @@ export type PublicUser = {
   voiceCloneStatus: VoiceCloneStatus;
   plan: AccountPlan;
   createdAt: string;
+  mapAge?: number | null;
+  mapGender?: "male" | "female" | null;
+  mapCity?: string | null;
+  mapNation?: string | null;
+  /** Empty until the first signup choice. Existing accounts stay private. */
+  accountKind?: "private" | "business" | null;
+  businessPaid?: boolean;
+  businessReady?: boolean;
+};
+
+export type BusinessPage = {
+  userId: string;
+  name: string;
+  about: string;
+  photo: string | null;
+  menuText: string;
+  pricePhotos: string[];
+  address: string;
+  lat: number | null;
+  lng: number | null;
+  callPhone: string | null;
+  landline: string | null;
+  allowChat: boolean;
+  allowWalkie: boolean;
+  allowCall: boolean;
+  paid: boolean;
+  ready: boolean;
+};
+
+export type MapPersonCard = {
+  id: string;
+  name: string;
+  photo: string | null;
+  age: number | null;
+  gender: "male" | "female" | null;
+  city: string | null;
+  nation: string | null;
+  hasMyPhone: boolean;
+  hasTheirPhone: boolean;
+  walkieOpen: boolean;
+};
+
+export type MapTokAsk = {
+  id: string;
+  fromId: string;
+  name: string;
+  photo: string | null;
 };
 
 /** Returned when phone OTP succeeds but the account is already active on another device. */

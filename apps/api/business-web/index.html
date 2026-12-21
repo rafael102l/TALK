@@ -1,0 +1,207 @@
+<!doctype html>
+<html lang="he" dir="rtl">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TalkHim עסק</title>
+<style>
+  body { margin: 0; background: #E8F4FC; color: #12325C; font: 16px/1.45 system-ui, sans-serif; }
+  main { max-width: 720px; margin: 0 auto; padding: 20px; }
+  h1 { margin: 0 0 12px; }
+  .card { background: #fff; border-radius: 16px; padding: 16px; margin: 12px 0; }
+  input, textarea, button { font: inherit; }
+  input, textarea { width: 100%; box-sizing: border-box; border: 0; background: #F4F8FD; border-radius: 12px; padding: 10px; margin: 6px 0 10px; }
+  button { background: #0E4CB8; color: #fff; border: 0; border-radius: 12px; padding: 10px 14px; }
+  .err { color: #E85D4C; }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; }
+  video { width: 100%; max-height: 240px; background: #000; border-radius: 12px; }
+</style>
+<main>
+  <h1>ניהול עסק</h1>
+  <p>אפשר להיכנס עם מספר וקוד, או לסרוק את הברקוד מהאפליקציה. מספר נייח יכול לקרוא כאן הודעות מתורגמות.</p>
+  <section class="card" id="login">
+    <label>מספר טלפון</label>
+    <input id="phone" inputmode="tel" placeholder="050...">
+    <label>מספר וואטסאפ, רק אם המספר נייח</label>
+    <input id="whatsapp" inputmode="tel">
+    <button id="send">שלח קוד</button>
+    <label>קוד</label>
+    <input id="otp" inputmode="numeric">
+    <button id="verify">כניסה</button>
+    <hr>
+    <label>קוד מהברקוד</label>
+    <input id="qr" placeholder="ABCD1234">
+    <button id="claim">כניסה עם ברקוד</button>
+    <div class="row" style="margin-top:10px">
+      <button id="scan" type="button">סריקת ברקוד</button>
+    </div>
+    <video id="cam" playsinline hidden></video>
+    <p class="err" id="loginErr"></p>
+  </section>
+  <section id="app" hidden>
+    <section class="card">
+      <h2>דף העסק</h2>
+      <label>שם</label><input id="name">
+      <label>על העסק</label><textarea id="about" rows="3"></textarea>
+      <label>תפריט</label><textarea id="menu" rows="4"></textarea>
+      <label>כתובת</label><input id="address">
+      <label>קו רוחב</label><input id="lat">
+      <label>קו אורך</label><input id="lng">
+      <label>נייח להצגה, רשות</label><input id="landline">
+      <label><input id="allowChat" type="checkbox"> אפשר הודעה</label>
+      <label><input id="allowWalkie" type="checkbox"> אפשר ווקי טוקי</label>
+      <label><input id="allowCall" type="checkbox"> אפשר שיחה</label>
+      <div class="row">
+        <button id="save">שמירה</button>
+        <label>תמונת עסק <input id="photo" type="file" accept="image/*"></label>
+        <label>תמונת מחיר <input id="price" type="file" accept="image/*"></label>
+      </div>
+      <p class="err" id="shopErr"></p>
+    </section>
+    <section class="card">
+      <h2>הודעות מתורגמות</h2>
+      <div id="msgs"></div>
+      <label>תשובה</label>
+      <input id="peer" placeholder="מזהה השיחה">
+      <textarea id="reply" rows="2"></textarea>
+      <button id="sendReply">שלח</button>
+    </section>
+  </section>
+</main>
+<script>
+const $ = (id) => document.getElementById(id);
+let token = localStorage.getItem("talk.biz.token") || "";
+let me = null;
+const err = (id, text) => { $(id).textContent = text || ""; };
+async function api(path, opt = {}) {
+  const headers = Object.assign({ Accept: "application/json" }, opt.headers || {});
+  if (token) headers.Authorization = "Bearer " + token;
+  if (opt.body && !(opt.body instanceof FormData)) headers["Content-Type"] = "application/json";
+  const res = await fetch(path, Object.assign({}, opt, { headers }));
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.message || "הבקשה נכשלה");
+  return data;
+}
+async function enter(nextToken, user) {
+  token = nextToken;
+  me = user;
+  localStorage.setItem("talk.biz.token", token);
+  $("login").hidden = true;
+  $("app").hidden = false;
+  await loadShop();
+  await loadMsgs();
+}
+async function loadShop() {
+  if (!me || me.accountKind !== "business") return;
+  const page = await api("/business/me");
+  $("name").value = page.name || "";
+  $("about").value = page.about || "";
+  $("menu").value = page.menuText || "";
+  $("address").value = page.address || "";
+  $("lat").value = page.lat ?? "";
+  $("lng").value = page.lng ?? "";
+  $("landline").value = page.landline || "";
+  $("allowChat").checked = !!page.allowChat;
+  $("allowWalkie").checked = !!page.allowWalkie;
+  $("allowCall").checked = !!page.allowCall;
+}
+async function loadMsgs() {
+  const rows = await api("/transmissions");
+  const lang = (me && me.listenLang) || "he";
+  const box = $("msgs");
+  box.innerHTML = "";
+  for (const row of rows.slice(0, 40)) {
+    const raw = row.translatedText || row.originalText || "";
+    let text = raw;
+    if (raw && row.language && row.language !== lang) {
+      try {
+        const translated = await api("/ai/translate", { method: "POST", body: JSON.stringify({ text: raw, source: row.language, target: lang }) });
+        text = translated.text || raw;
+      } catch {}
+    }
+    const item = document.createElement("p");
+    item.textContent = (row.mine ? "אני: " : (row.senderName || "הודעה") + ": ") + (text || row.kind || "");
+    item.style.cursor = "pointer";
+    item.onclick = () => { $("peer").value = row.peerId || row.senderId || ""; };
+    box.appendChild(item);
+  }
+}
+$("send").onclick = async () => {
+  err("loginErr", "");
+  try {
+    await api("/auth/otp/request", { method: "POST", body: JSON.stringify({ phone: $("phone").value, whatsapp: $("whatsapp").value || undefined }) });
+  } catch (e) { err("loginErr", e.message); }
+};
+$("verify").onclick = async () => {
+  err("loginErr", "");
+  try {
+    const result = await api("/auth/otp/verify", { method: "POST", body: JSON.stringify({ phone: $("phone").value, code: $("otp").value }) });
+    if (!result.token) throw new Error("הכניסה לא הושלמה");
+    await enter(result.token, result.user);
+  } catch (e) { err("loginErr", e.message); }
+};
+$("claim").onclick = async () => {
+  err("loginErr", "");
+  try {
+    const result = await api("/business/web/claim", { method: "POST", body: JSON.stringify({ code: $("qr").value }) });
+    await enter(result.token, result.user);
+  } catch (e) { err("loginErr", e.message); }
+};
+$("scan").onclick = async () => {
+  err("loginErr", "");
+  if (!navigator.mediaDevices || !window.BarcodeDetector) {
+    err("loginErr", "הדפדפן לא סורק ברקוד. אפשר להקליד את הקוד.");
+    return;
+  }
+  const video = $("cam");
+  video.hidden = false;
+  const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" } });
+  video.srcObject = stream;
+  await video.play();
+  const detector = new BarcodeDetector({ formats: ["qr_code"] });
+  const tick = async () => {
+    const hits = await detector.detect(video).catch(() => []);
+    const raw = hits[0] && hits[0].rawValue;
+    if (raw) {
+      const found = /code=([A-Za-z0-9]+)/.exec(raw);
+      $("qr").value = found ? found[1] : raw;
+      stream.getTracks().forEach((track) => track.stop());
+      video.hidden = true;
+      $("claim").click();
+      return;
+    }
+    requestAnimationFrame(tick);
+  };
+  tick();
+};
+$("save").onclick = async () => {
+  err("shopErr", "");
+  try {
+    await api("/business/me", { method: "PATCH", body: JSON.stringify({
+      name: $("name").value, about: $("about").value, menuText: $("menu").value, address: $("address").value,
+      lat: $("lat").value === "" ? null : Number($("lat").value), lng: $("lng").value === "" ? null : Number($("lng").value),
+      landline: $("landline").value || null, allowChat: $("allowChat").checked, allowWalkie: $("allowWalkie").checked, allowCall: $("allowCall").checked
+    }) });
+  } catch (e) { err("shopErr", e.message); }
+};
+async function upload(kind, file) {
+  if (!file) return;
+  const form = new FormData();
+  form.append("photo", file);
+  await api(kind === "price" ? "/business/me/price-photo" : "/business/me/photo", { method: "POST", body: form });
+}
+$("photo").onchange = () => upload("photo", $("photo").files[0]).catch((e) => err("shopErr", e.message));
+$("price").onchange = () => upload("price", $("price").files[0]).catch((e) => err("shopErr", e.message));
+$("sendReply").onclick = async () => {
+  const peer = $("peer").value.trim();
+  const text = $("reply").value.trim();
+  if (!peer || !text) return;
+  await api("/transmissions/text", { method: "POST", body: JSON.stringify({ originalText: text, targetUserIds: [peer] }) });
+  $("reply").value = "";
+  await loadMsgs();
+};
+const bootCode = new URLSearchParams(location.search).get("code");
+if (bootCode) $("qr").value = bootCode;
+if (token) {
+  api("/users/me").then((user) => enter(token, user)).catch(() => localStorage.removeItem("talk.biz.token"));
+}
+</script>

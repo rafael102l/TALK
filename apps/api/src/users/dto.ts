@@ -1,4 +1,5 @@
-import { IsEmail, IsIn, IsOptional, IsString, MaxLength, MinLength } from "class-validator";
+import { Transform } from "class-transformer";
+import { IsEmail, IsIn, IsInt, IsOptional, IsString, Max, MaxLength, Min, MinLength } from "class-validator";
 import { LANGUAGES } from "@talk/shared";
 
 const codes = LANGUAGES.map((l) => l.code);
@@ -29,6 +30,35 @@ export class UpdateProfileDto {
   @IsOptional()
   @IsIn(["FREE", "PLUS"])
   plan?: "FREE" | "PLUS";
+
+  @IsOptional()
+  @Transform(({ value }) => (value === "" || value === null ? null : value === undefined ? undefined : Number(value)))
+  @IsInt()
+  @Min(1)
+  @Max(120)
+  mapAge?: number | null;
+
+  @IsOptional()
+  @Transform(({ value }) => (value === "" ? null : value))
+  @IsIn(["male", "female"])
+  mapGender?: "male" | "female" | null;
+
+  @IsOptional()
+  @Transform(({ value }) => (value === "" ? null : value))
+  @IsString()
+  @MaxLength(60)
+  mapCity?: string | null;
+
+  @IsOptional()
+  @Transform(({ value }) => (value === "" ? null : value))
+  @IsString()
+  @MaxLength(2)
+  mapNation?: string | null;
+}
+
+export class TokTokAnswerDto {
+  @IsIn(["approve", "decline"])
+  answer!: "approve" | "decline";
 }
 
 export class PushTokenDto {

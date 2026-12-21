@@ -22,6 +22,7 @@ import { CallRegistry, type LiveCall } from "./call.registry";
 import { FloorService } from "./floor.service";
 import { PresenceService } from "./presence.service";
 import { PushService } from "../push/push.service";
+import { BusinessService } from "../business/business.service";
 import { APP_NAME_EN, notifyChrome } from "../i18n/notifyChrome";
 import { tooShortWalkie } from "../ai/stt.service";
 
@@ -59,6 +60,7 @@ export class RealtimeGateway implements OnGatewayConnection, OnGatewayDisconnect
     private readonly calls: CallRegistry,
     private readonly push: PushService,
     private readonly moduleRef: ModuleRef,
+    private readonly business: BusinessService,
   ) {}
 
   async handleConnection(client: AuthedSocket) {
@@ -325,6 +327,7 @@ export class RealtimeGateway implements OnGatewayConnection, OnGatewayDisconnect
     if (!client.userId) return;
     const left = this.server.sockets.adapter.rooms.get(`user:${client.userId}`)?.size ?? 0;
     if (left > 0) return;
+    this.dropMapPerson(client.userId);
     const lastSeen = await this.presence.setOffline(client.userId);
     this.server.emit(SOCKET_EVENTS.PRESENCE, { userId: client.userId, online: false, lastSeen });
   }
@@ -1590,6 +1593,79 @@ export class RealtimeGateway implements OnGatewayConnection, OnGatewayDisconnect
     }
   }
 
+  /** People currently sharing a point on the area map. Name and position only. */
+  private readonly mapPeople = new Map<string, { name: string; lat: number; lng: number; at: number; hidden?: boolean }>();
+
+  @SubscribeMessage("map:here")
+  async mapHere(
+    @ConnectedSocket() client: AuthedSocket,
+    @MessageBody() body: { lat?: number; lng?: number },
+  ) {
+    if (!client.userId) return { ok: false };
+    const lat = Number(body?.lat);
+    const lng = Number(body?.lng);
+    if (!Number.isFinite(lat) || !Number.isFinite(lng)) return { ok: false };
+    if (lat < -85 || lat > 85 || lng < -180 || lng > 180) return { ok: false };
+    const user = await this.prisma.user.findUnique({ where: { id: client.userId }, select: { accountKind: true } });
+    this.mapPeople.set(client.userId, {
+      name: mapPublicName(client.displayName),
+      lat,
+      lng,
+      at: Date.now(),
+      hidden: user?.accountKind === "business",
+    });
+    void this.pushMapNear();
+    return { ok: true };
+  }
+
+  @SubscribeMessage("map:leave")
+  mapLeave(@ConnectedSocket() client: AuthedSocket) {
+    if (!client.userId) return { ok: false };
+    this.dropMapPerson(client.userId);
+    return { ok: true };
+  }
+
+  private dropMapPerson(userId: string) {
+    if (!this.mapPeople.delete(userId)) return;
+    void this.pushMapNear();
+  }
+
+  /** Send each sharing phone the other people within 40km. No phone number. */
+  private async pushMapNear() {
+    const now = Date.now();
+    for (const [id, person] of [...this.mapPeople]) {
+      if (now - person.at > 45_000) this.mapPeople.delete(id);
+    }
+    const shops = await this.business.livePins().catch(() => []);
+    for (const [id, person] of this.mapPeople) {
+      const people: Array<{ id: string; name: string; lat: number; lng: number; kind: "person" | "business"; photo?: string | null }> = [];
+      for (const [otherId, other] of this.mapPeople) {
+        if (otherId === id || other.hidden) continue;
+        if (mapKm(person, other) > 40) continue;
+        people.push({
+          id: otherId,
+          name: other.name,
+          lat: other.lat,
+          lng: other.lng,
+          kind: "person" as const,
+        });
+      }
+      for (const shop of shops) {
+        if (shop.userId === id || shop.lat == null || shop.lng == null) continue;
+        if (mapKm(person, { lat: shop.lat, lng: shop.lng }) > 40) continue;
+        people.push({
+          id: shop.userId,
+          name: shop.name,
+          lat: shop.lat,
+          lng: shop.lng,
+          kind: "business",
+          photo: shop.photo,
+        });
+      }
+      this.server.to(`user:${id}`).emit("map:near", { people });
+    }
+  }
+
   private readToken(client: Socket) {
     const auth = client.handshake.auth as { token?: string };
     if (auth?.token) return auth.token.replace(/^Bearer\s+/i, "");
@@ -1597,6 +1673,22 @@ export class RealtimeGateway implements OnGatewayConnection, OnGatewayDisconnect
     if (header) return header.replace(/^Bearer\s+/i, "");
     throw new Error("missing token");
   }
+}
+
+function mapPublicName(raw?: string) {
+  const name = (raw || "").trim();
+  if (!name || /^\+?\d[\d\s()-]{6,}$/.test(name)) return "";
+  return name.slice(0, 40);
+}
+
+function mapKm(a: { lat: number; lng: number }, b: { lat: number; lng: number }) {
+  const p = Math.PI / 180;
+  const dLat = (b.lat - a.lat) * p;
+  const dLng = (b.lng - a.lng) * p;
+  const s =
+    Math.sin(dLat / 2) ** 2 +
+    Math.cos(a.lat * p) * Math.cos(b.lat * p) * Math.sin(dLng / 2) ** 2;
+  return 2 * 6371 * Math.asin(Math.min(1, Math.sqrt(s)));
 }
 
 function isWalkiePayload(payload: unknown) {

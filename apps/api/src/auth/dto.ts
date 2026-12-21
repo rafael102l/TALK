@@ -10,6 +10,12 @@ export class RequestOtpDto {
   @IsString()
   @MaxLength(11)
   appHash?: string;
+
+  /** WhatsApp number that receives the code when the login phone is a landline. */
+  @IsOptional()
+  @IsString()
+  @MaxLength(20)
+  whatsapp?: string;
 }
 
 export class VerifyOtpDto {

@@ -22,5 +22,12 @@ export function toPublicUser(user: User): PublicUser {
     voiceCloneStatus: user.voiceCloneStatus,
     plan: user.plan === "PLUS" ? "PLUS" : "FREE",
     createdAt: user.createdAt.toISOString(),
+    mapAge: user.mapAge ?? null,
+    mapGender: user.mapGender === "female" || user.mapGender === "male" ? user.mapGender : null,
+    mapCity: user.mapCity ?? null,
+    mapNation: user.mapNation ?? null,
+    accountKind: user.accountKind === "business" ? "business" : user.accountKind === "private" ? "private" : null,
+    businessPaid: user.accountKind === "business" && Boolean(user.businessPaidUntil && user.businessPaidUntil.getTime() > Date.now()),
+    businessReady: Boolean(user.businessReady),
   };
 }

@@ -43,6 +43,104 @@ export class PrismaService extends PrismaClient implements OnModuleInit, OnModul
         `CREATE UNIQUE INDEX IF NOT EXISTS "Transmission_senderId_clientLocalId_key" ON "Transmission"("senderId", "clientLocalId")`,
       );
       await this.$executeRawUnsafe(`ALTER TABLE "User" ADD COLUMN IF NOT EXISTS "fcmToken" TEXT`);
+      await this.$executeRawUnsafe(`ALTER TABLE "User" ADD COLUMN IF NOT EXISTS "mapAge" INTEGER`);
+      await this.$executeRawUnsafe(`ALTER TABLE "User" ADD COLUMN IF NOT EXISTS "mapGender" TEXT`);
+      await this.$executeRawUnsafe(`ALTER TABLE "User" ADD COLUMN IF NOT EXISTS "mapCity" TEXT`);
+      await this.$executeRawUnsafe(`ALTER TABLE "User" ADD COLUMN IF NOT EXISTS "mapNation" TEXT`);
+      await this.$executeRawUnsafe(`ALTER TABLE "User" ADD COLUMN IF NOT EXISTS "accountKind" TEXT NOT NULL DEFAULT 'private'`);
+      await this.$executeRawUnsafe(`ALTER TABLE "User" ADD COLUMN IF NOT EXISTS "businessPaidUntil" TIMESTAMP(3)`);
+      await this.$executeRawUnsafe(`ALTER TABLE "User" ADD COLUMN IF NOT EXISTS "businessReady" BOOLEAN NOT NULL DEFAULT false`);
+      await this.$executeRawUnsafe(`
+        CREATE TABLE IF NOT EXISTS "BusinessWebCode" (
+          "code" TEXT PRIMARY KEY,
+          "userId" TEXT NOT NULL,
+          "expiresAt" TIMESTAMP(3) NOT NULL,
+          "usedAt" TIMESTAMP(3),
+          "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )
+      `);
+      await this.$executeRawUnsafe(`
+        CREATE TABLE IF NOT EXISTS "BusinessProfile" (
+          "userId" TEXT PRIMARY KEY,
+          "name" TEXT NOT NULL DEFAULT '',
+          "about" TEXT NOT NULL DEFAULT '',
+          "photoUrl" TEXT,
+          "menuText" TEXT NOT NULL DEFAULT '',
+          "pricePhotos" TEXT NOT NULL DEFAULT '[]',
+          "address" TEXT NOT NULL DEFAULT '',
+          "lat" DOUBLE PRECISION,
+          "lng" DOUBLE PRECISION,
+          "landlineE164" TEXT,
+          "whatsappE164" TEXT,
+          "allowChat" BOOLEAN NOT NULL DEFAULT true,
+          "allowWalkie" BOOLEAN NOT NULL DEFAULT false,
+          "allowCall" BOOLEAN NOT NULL DEFAULT true,
+          "status" TEXT NOT NULL DEFAULT 'PENDING',
+          "paidUntil" TIMESTAMP(3),
+          "cardcomToken" TEXT,
+          "cardMonth" TEXT,
+          "cardYear" TEXT,
+          "lowProfileId" TEXT,
+          "payId" TEXT,
+          "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          "updatedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )
+      `);
+      await this.$executeRawUnsafe(`
+        CREATE TABLE IF NOT EXISTS "PttQuota" (
+          "userId" TEXT PRIMARY KEY,
+          "credits" INTEGER NOT NULL DEFAULT 3,
+          "updatedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )
+      `);
+      await this.$executeRawUnsafe(`
+        CREATE TABLE IF NOT EXISTS "PttQuotaLedger" (
+          "id" TEXT PRIMARY KEY,
+          "userId" TEXT NOT NULL,
+          "idempotencyKey" TEXT NOT NULL,
+          "kind" TEXT NOT NULL,
+          "delta" INTEGER NOT NULL,
+          "creditsAfter" INTEGER NOT NULL,
+          "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )
+      `);
+      await this.$executeRawUnsafe(
+        `CREATE UNIQUE INDEX IF NOT EXISTS "PttQuotaLedger_userId_idempotencyKey_key" ON "PttQuotaLedger"("userId", "idempotencyKey")`,
+      );
+      await this.$executeRawUnsafe(
+        `CREATE INDEX IF NOT EXISTS "PttQuotaLedger_userId_createdAt_idx" ON "PttQuotaLedger"("userId", "createdAt")`,
+      );
+      await this.$executeRawUnsafe(`
+        CREATE TABLE IF NOT EXISTS "PttRewardIntent" (
+          "id" TEXT PRIMARY KEY,
+          "userId" TEXT NOT NULL,
+          "idempotencyKey" TEXT NOT NULL,
+          "status" TEXT NOT NULL DEFAULT 'PENDING',
+          "verifiedAt" TIMESTAMP(3),
+          "grantedAt" TIMESTAMP(3),
+          "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )
+      `);
+      await this.$executeRawUnsafe(
+        `CREATE UNIQUE INDEX IF NOT EXISTS "PttRewardIntent_idempotencyKey_key" ON "PttRewardIntent"("idempotencyKey")`,
+      );
+      await this.$executeRawUnsafe(
+        `CREATE INDEX IF NOT EXISTS "PttRewardIntent_userId_status_idx" ON "PttRewardIntent"("userId", "status")`,
+      );
+      await this.$executeRawUnsafe(`
+        CREATE TABLE IF NOT EXISTS "MapTok" (
+          "id" TEXT PRIMARY KEY,
+          "fromId" TEXT NOT NULL,
+          "toId" TEXT NOT NULL,
+          "status" TEXT NOT NULL DEFAULT 'PENDING',
+          "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          "updatedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )
+      `);
+      await this.$executeRawUnsafe(
+        `CREATE UNIQUE INDEX IF NOT EXISTS "MapTok_fromId_toId_key" ON "MapTok"("fromId", "toId")`,
+      );
+      await this.$executeRawUnsafe(`CREATE INDEX IF NOT EXISTS "MapTok_toId_status_idx" ON "MapTok"("toId", "status")`);
       await this.$executeRawUnsafe(
         `CREATE TABLE IF NOT EXISTS "CallDevice" (
           "userId" TEXT PRIMARY KEY,

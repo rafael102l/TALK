@@ -1,4 +1,5 @@
 import { isSupportedCountry, parsePhoneNumberFromString, type CountryCode } from "libphonenumber-js";
+import { parsePhoneNumberFromString as parsePhoneMax } from "libphonenumber-js/max";
 import { sha256 } from "js-sha256";
 
 export { isSupportedCountry, type CountryCode };
@@ -26,6 +27,15 @@ export function toE164(input: string, defaultCountry: CountryCode = DEFAULT_COUN
     if (parsed?.isValid()) return parsed.number;
   }
   return null;
+}
+
+/** True for a fixed line. Mobile and mixed numbers stay false. */
+export function isLandline(input: string, defaultCountry: CountryCode = DEFAULT_COUNTRY): boolean {
+  const e164 = toE164(input, defaultCountry);
+  if (!e164) return false;
+  const parsed = parsePhoneMax(e164);
+  const type = parsed?.getType();
+  return type === "FIXED_LINE" || type === "VOIP";
 }
 
 export function guessE164(input: string): string | null {

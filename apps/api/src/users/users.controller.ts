@@ -18,7 +18,7 @@ import { CurrentUser } from "../auth/current-user.decorator";
 import { JwtAuthGuard } from "../auth/jwt-auth.guard";
 import { PushService } from "../push/push.service";
 import { RealtimeGateway } from "../realtime/realtime.gateway";
-import { CallEndDto, CallPushDto, PushTokenDto, UpdateProfileDto } from "./dto";
+import { CallEndDto, CallPushDto, PushTokenDto, TokTokAnswerDto, UpdateProfileDto } from "./dto";
 import { UsersService } from "./users.service";
 
 @Controller("users")
@@ -33,6 +33,26 @@ export class UsersController {
   @Get("me")
   me(@CurrentUser() user: User) {
     return this.users.me(user);
+  }
+
+  @Get("toktok/inbox")
+  tokTokInbox(@CurrentUser() user: User) {
+    return this.users.tokTokInbox(user);
+  }
+
+  @Post("toktok/:id/answer")
+  answerTokTok(@CurrentUser() user: User, @Param("id") id: string, @Body() body: TokTokAnswerDto) {
+    return this.users.answerTokTok(user, id, body.answer);
+  }
+
+  @Get(":userId/map-card")
+  mapCard(@CurrentUser() user: User, @Param("userId") userId: string) {
+    return this.users.mapCard(user, userId);
+  }
+
+  @Post(":userId/toktok")
+  sendTokTok(@CurrentUser() user: User, @Param("userId") userId: string) {
+    return this.users.sendTokTok(user, userId);
   }
 
   @Get(":userId")

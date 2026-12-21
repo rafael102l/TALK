@@ -1,7 +1,7 @@
 import { BadRequestException, Injectable, UnauthorizedException } from "@nestjs/common";
 import { JwtService } from "@nestjs/jwt";
 import { User } from "@prisma/client";
-import { hashPhone, toE164 } from "@talk/shared";
+import { hashPhone, isLandline, toE164 } from "@talk/shared";
 import * as bcrypt from "bcryptjs";
 import { PrismaService } from "../prisma/prisma.service";
 import { RealtimeGateway } from "../realtime/realtime.gateway";
@@ -18,6 +18,9 @@ type TransferChallengePayload = {
 
 @Injectable()
 export class AuthService {
+  /** Landline login sends the code to this WhatsApp until the business row exists. */
+  private readonly landlineWhatsapp = new Map<string, string>();
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly jwt: JwtService,
@@ -72,8 +75,29 @@ export class AuthService {
     return { token, user: toPublicUser(updated) };
   }
 
-  async requestOtp(phone: string, appHash?: string) {
+  async requestOtp(phone: string, appHash?: string, whatsapp?: string) {
     const phoneE164 = this.normalizePhone(phone);
+    const landline = isLandline(phoneE164);
+    let whatsappE164 = "";
+    if (landline) {
+      const given = whatsapp ? toE164(whatsapp) : null;
+      let saved = "";
+      if (!given) {
+        const user = await this.prisma.user.findUnique({ where: { phoneE164 }, select: { id: true } });
+        if (user) {
+          const row = await this.prisma.businessProfile.findUnique({
+            where: { userId: user.id },
+            select: { whatsappE164: true },
+          });
+          saved = row?.whatsappE164 || "";
+        }
+      }
+      whatsappE164 = given || saved;
+      if (!whatsappE164 || isLandline(whatsappE164)) {
+        throw new BadRequestException("למספר נייח צריך מספר וואטסאפ של המכשיר");
+      }
+      this.landlineWhatsapp.set(phoneE164, whatsappE164);
+    }
     const recent = await this.prisma.otpCode.findFirst({
       where: {
         phoneE164,
@@ -105,22 +129,36 @@ export class AuthService {
     }
 
     const hash = (appHash || "").replace(/[^\w+/=]/g, "").slice(0, 11);
-    const smsOk = await this.sendSms(
-      phoneE164,
-      hash
-        ? `<#> קוד אימות: ${code}\nהקוד תקף ל-5 דק'.\n${hash}`
-        : `קוד אימות: ${code}\nהקוד תקף ל-5 דק'.`,
-    );
+    const text = hash
+      ? `<#> קוד אימות: ${code}\nהקוד תקף ל-5 דק'.\n${hash}`
+      : `קוד אימות: ${code}\nהקוד תקף ל-5 דק'.`;
+    const smsOk = landline ? await this.sendWhatsApp(whatsappE164, text) : await this.sendSms(phoneE164, text);
     const showDev = this.allowDevBypass();
     if (!smsOk) {
-      console.warn(`[TALK OTP] SMS not sent to ${phoneE164} — check TWILIO_* env and trial verified numbers`);
+      console.warn(
+        landline
+          ? `[TALK OTP] WhatsApp not sent to ${whatsappE164} — check TWILIO_WHATSAPP_FROM`
+          : `[TALK OTP] SMS not sent to ${phoneE164} — check TWILIO_* env and trial verified numbers`,
+      );
     } else {
-      console.log(`[TALK OTP] SMS queued to ${phoneE164}`);
+      console.log(landline ? `[TALK OTP] WhatsApp queued to ${whatsappE164}` : `[TALK OTP] SMS queued to ${phoneE164}`);
     }
     if (showDev) {
       console.log(`[TALK OTP] ${phoneE164} → ${code} (also accepts ${process.env.OTP_DEV_CODE ?? "000000"})`);
     }
-    return { ok: true, phoneE164, smsSent: smsOk, devCode: showDev ? code : undefined };
+    if (landline && !smsOk && !showDev) {
+      throw new BadRequestException("לא הצלחנו לשלוח את הקוד לוואטסאפ");
+    }
+    if (landline && whatsappE164) {
+      const user = await this.prisma.user.findUnique({ where: { phoneE164 }, select: { id: true } });
+      if (user) {
+        await this.prisma.businessProfile.updateMany({
+          where: { userId: user.id },
+          data: { whatsappE164 },
+        });
+      }
+    }
+    return { ok: true, phoneE164, smsSent: smsOk, landline, devCode: showDev ? code : undefined };
   }
 
   async verifyOtp(phone: string, code: string) {
@@ -143,6 +181,7 @@ export class AuthService {
           phoneHash,
           sessionVersion: 0,
           sessionActive: false,
+          accountKind: "",
         },
       });
       await this.prisma.contact.updateMany({
@@ -150,6 +189,7 @@ export class AuthService {
         data: { matchedUserId: user.id },
       });
       const session = await this.issueSession(user);
+      await this.rememberLandlineWhatsapp(user.id, phoneE164);
       return { ...session, isNew: true };
     }
 
@@ -172,7 +212,18 @@ export class AuthService {
 
     // One SMS is enough. Signing in here replaces the other device.
     const session = await this.issueSession(user);
+    await this.rememberLandlineWhatsapp(user.id, phoneE164);
     return { ...session, isNew: false };
+  }
+
+  private async rememberLandlineWhatsapp(userId: string, phoneE164: string) {
+    const whatsappE164 = this.landlineWhatsapp.get(phoneE164);
+    if (!whatsappE164) return;
+    await this.prisma.businessProfile.upsert({
+      where: { userId },
+      create: { userId, whatsappE164 },
+      update: { whatsappE164 },
+    });
   }
 
   private async beginDeviceTransfer(user: User) {
@@ -363,6 +414,16 @@ export class AuthService {
     if (matched && !matched.consumed) {
       await this.prisma.otpCode.update({ where: { id: matched.id }, data: { consumed: true } });
     }
+  }
+
+  async sendWhatsApp(to: string, body: string): Promise<boolean> {
+    const sid = process.env.TWILIO_ACCOUNT_SID;
+    const token = process.env.TWILIO_AUTH_TOKEN;
+    const from = (process.env.TWILIO_WHATSAPP_FROM || "").trim();
+    if (!sid || !token || !from) return false;
+    const dest = to.startsWith("whatsapp:") ? to : `whatsapp:${to}`;
+    const sender = from.startsWith("whatsapp:") ? from : `whatsapp:${from}`;
+    return this.postTwilio(sid, token, dest, sender, body);
   }
 
   async sendSms(to: string, body: string): Promise<boolean> {

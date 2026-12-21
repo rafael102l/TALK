@@ -16,6 +16,8 @@ import { FirebaseModule } from "./firebase/firebase.module";
 import { TransmissionsModule } from "./transmissions/transmissions.module";
 import { UsersModule } from "./users/users.module";
 import { InvestmentsModule } from "./investments/investments.module";
+import { PttQuotaModule } from "./ptt-quota/ptt-quota.module";
+import { BusinessModule } from "./business/business.module";
 
 @Module({
   imports: [
@@ -33,6 +35,8 @@ import { InvestmentsModule } from "./investments/investments.module";
     AiModule,
     TransmissionsModule,
     InvestmentsModule,
+    PttQuotaModule,
+    BusinessModule,
     AdminModule,
   ],
   controllers: [MetaController, CallsIceController],

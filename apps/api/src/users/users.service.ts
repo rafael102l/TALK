@@ -1,12 +1,13 @@
 import { BadRequestException, Injectable, NotFoundException } from "@nestjs/common";
 import { User } from "@prisma/client";
-import { SOCKET_EVENTS } from "@talk/shared";
+import { MapPersonCard, MapTokAsk, SOCKET_EVENTS } from "@talk/shared";
 import { VoiceCloneService } from "../ai/voice-clone.service";
 import { TtsService } from "../ai/tts.service";
 import { voiceSampleCheck } from "../ai/voice-align";
 import { forgetUser } from "../auth/load-user";
 import { ContactsService } from "../contacts/contacts.service";
 import { PrismaService } from "../prisma/prisma.service";
+import { PttQuotaService } from "../ptt-quota/ptt-quota.service";
 import { RealtimeGateway } from "../realtime/realtime.gateway";
 import { StorageService } from "../storage/storage.service";
 import { toPublicUser } from "./user.mapper";
@@ -20,6 +21,7 @@ export class UsersService {
     private readonly tts: TtsService,
     private readonly realtime: RealtimeGateway,
     private readonly contacts: ContactsService,
+    private readonly pttQuota: PttQuotaService,
   ) {}
 
   me(user: User) {
@@ -74,6 +76,10 @@ export class UsersService {
       listenLang?: string;
       voiceGender?: "male" | "female" | "child";
       plan?: "FREE" | "PLUS";
+      mapAge?: number | null;
+      mapGender?: "male" | "female" | null;
+      mapCity?: string | null;
+      mapNation?: string | null;
     },
   ) {
     const lang = data.speakLang || data.listenLang;
@@ -89,9 +95,119 @@ export class UsersService {
         ...(data.voiceGender !== undefined ? { voiceGender: data.voiceGender } : {}),
         ...(data.plan !== undefined ? { plan: data.plan } : {}),
         ...(lang ? { speakLang: lang, listenLang: lang } : {}),
+        ...(data.mapAge !== undefined ? { mapAge: data.mapAge } : {}),
+        ...(data.mapGender !== undefined ? { mapGender: data.mapGender } : {}),
+        ...(data.mapCity !== undefined ? { mapCity: data.mapCity?.trim() || null } : {}),
+        ...(data.mapNation !== undefined ? { mapNation: data.mapNation?.trim().toUpperCase() || null } : {}),
       },
     });
+    forgetUser(updated.id);
     return toPublicUser(updated);
+  }
+
+  async mapCard(viewer: User, userId: string): Promise<MapPersonCard> {
+    const other = userId === viewer.id ? viewer : await this.prisma.user.findUnique({ where: { id: userId } });
+    if (!other) throw new NotFoundException();
+    const hidden = other.id !== viewer.id && (await this.contacts.isBlockedBy(other.id, viewer.id));
+    const hasMyPhone = other.id === viewer.id ? true : await this.hasPhone(other.id, viewer);
+    const hasTheirPhone = other.id === viewer.id ? true : await this.hasPhone(viewer.id, other);
+    const walkieOpen = hasMyPhone || hasTheirPhone || (await this.tokApproved(viewer.id, other.id));
+    return {
+      id: other.id,
+      name: other.displayName || "",
+      photo: hidden ? null : toPublicUser(other).avatarUrl,
+      age: other.mapAge ?? null,
+      gender: other.mapGender === "female" || other.mapGender === "male" ? other.mapGender : null,
+      city: other.mapCity ?? null,
+      nation: other.mapNation ?? null,
+      hasMyPhone,
+      hasTheirPhone,
+      walkieOpen,
+    };
+  }
+
+  async sendTokTok(viewer: User, userId: string) {
+    if (viewer.id === userId) throw new BadRequestException("אי אפשר לשלוח טוק טוק לעצמך");
+    const other = await this.prisma.user.findUnique({ where: { id: userId } });
+    if (!other) throw new NotFoundException();
+    if ((await this.hasPhone(other.id, viewer)) || (await this.hasPhone(viewer.id, other))) {
+      throw new BadRequestException("אפשר לשלוח ווקי טוקי");
+    }
+    const prior = await this.prisma.mapTok.findUnique({
+      where: { fromId_toId: { fromId: viewer.id, toId: other.id } },
+    });
+    if (!prior) await this.pttQuota.consumeTokTok(viewer, other.id);
+    const row = await this.prisma.mapTok.upsert({
+      where: { fromId_toId: { fromId: viewer.id, toId: other.id } },
+      create: { fromId: viewer.id, toId: other.id, status: "PENDING" },
+      update: { status: "PENDING" },
+    });
+    const ask: MapTokAsk = {
+      id: row.id,
+      fromId: viewer.id,
+      name: viewer.displayName || "",
+      photo: toPublicUser(viewer).avatarUrl,
+    };
+    this.realtime.emitToUser(other.id, SOCKET_EVENTS.MAP_TOKTOK, ask);
+    return { ok: true, id: row.id };
+  }
+
+  async tokTokInbox(viewer: User): Promise<MapTokAsk[]> {
+    const rows = await this.prisma.mapTok.findMany({
+      where: { toId: viewer.id, status: "PENDING" },
+      include: { from: true },
+      orderBy: { createdAt: "desc" },
+      take: 20,
+    });
+    return rows.map((row) => ({
+      id: row.id,
+      fromId: row.fromId,
+      name: row.from.displayName || "",
+      photo: toPublicUser(row.from).avatarUrl,
+    }));
+  }
+
+  async answerTokTok(viewer: User, id: string, answer: "approve" | "decline") {
+    const row = await this.prisma.mapTok.findUnique({ where: { id } });
+    if (!row || row.toId !== viewer.id) throw new NotFoundException();
+    const status = answer === "approve" ? "APPROVED" : "DECLINED";
+    await this.prisma.mapTok.update({ where: { id }, data: { status } });
+    const payload = {
+      id: row.id,
+      fromId: row.fromId,
+      toId: viewer.id,
+      approved: answer === "approve",
+      name: viewer.displayName || "",
+      photo: toPublicUser(viewer).avatarUrl,
+    };
+    this.realtime.emitToUser(row.fromId, SOCKET_EVENTS.MAP_TOKTOK_ANSWER, payload);
+    this.realtime.emitToUser(viewer.id, SOCKET_EVENTS.MAP_TOKTOK_ANSWER, payload);
+    return { ok: true, status };
+  }
+
+  private async hasPhone(ownerId: string, viewer: User) {
+    const row = await this.prisma.contact.findFirst({
+      where: {
+        ownerId,
+        OR: [{ matchedUserId: viewer.id }, { phoneHash: viewer.phoneHash }],
+      },
+      select: { id: true },
+    });
+    return Boolean(row);
+  }
+
+  private async tokApproved(a: string, b: string) {
+    const row = await this.prisma.mapTok.findFirst({
+      where: {
+        status: "APPROVED",
+        OR: [
+          { fromId: a, toId: b },
+          { fromId: b, toId: a },
+        ],
+      },
+      select: { id: true },
+    });
+    return Boolean(row);
   }
 
   async savePushToken(user: User, token: string) {
