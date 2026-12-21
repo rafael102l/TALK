@@ -55,16 +55,19 @@ export class PlansService {
       where: { id: user.id },
       data: { planPayId: payId },
     });
-    const amount = PLAN_PRICE_ILS[tier];
+    const amount = Number(PLAN_PRICE_ILS[tier].toFixed(2));
+    const productName = tier === "premium" ? "TalkHim Premium" : tier === "vip" ? "TalkHim Premium VIP" : "TalkHim Business";
+    const returnValue = `${payId}-${tier}`;
     const body: Record<string, unknown> = {
       TerminalNumber: cfg.terminal,
       ApiName: cfg.apiName,
-      Operation: "ChargeAndCreateToken",
+      ...(cfg.apiPassword ? { ApiPassword: cfg.apiPassword } : {}),
+      Operation: "ChargeOnly",
       Amount: amount,
       ISOCoinId: 1,
       Language: cardcomLang(user.speakLang || user.listenLang),
-      ProductName: `TalkHim+ ${tier}`,
-      ReturnValue: `${payId}:${tier}`,
+      ProductName: productName,
+      ReturnValue: returnValue,
       SuccessRedirectUrl: `${base}/plans/done?ok=1`,
       FailedRedirectUrl: `${base}/plans/done?ok=0`,
       WebHookUrl: `${base}/plans/webhook`,
@@ -74,7 +77,6 @@ export class PlansService {
         IsHideCardOwnerIdentityNumber: true,
       },
       AdvancedDefinition: {
-        ...(cfg.apiPassword ? { ApiPassword: cfg.apiPassword } : {}),
         MaxNumOfPayments: 1,
         MinNumOfPayments: 1,
         ISOCoinName: "ILS",
@@ -87,12 +89,13 @@ export class PlansService {
       created = await this.cardcomPost("https://secure.cardcom.solutions/api/v11/LowProfile/Create", {
         TerminalNumber: cfg.terminal,
         ApiName: cfg.apiName,
+        ...(cfg.apiPassword ? { ApiPassword: cfg.apiPassword } : {}),
         Operation: "ChargeOnly",
         Amount: amount,
         ISOCoinId: 1,
         Language: cardcomLang(user.speakLang || user.listenLang),
-        ProductName: `TalkHim+ ${tier}`,
-        ReturnValue: `${payId}:${tier}`,
+        ProductName: productName,
+        ReturnValue: returnValue,
         SuccessRedirectUrl: `${base}/plans/done?ok=1`,
         FailedRedirectUrl: `${base}/plans/done?ok=0`,
         WebHookUrl: `${base}/plans/webhook`,
@@ -102,8 +105,9 @@ export class PlansService {
     }
     const lowProfileId = String(created.LowProfileId || created.lowProfileId || "").trim() || null;
     if (code !== 0 || !url) {
-      this.log.warn(`cardcom plan create failed code=${code} desc=${String(created.Description || "")}`);
-      throw new BadRequestException("לא ניתן לפתוח את דף התשלום כרגע");
+      const desc = String(created.Description || created.description || created.raw || "").trim();
+      this.log.warn(`cardcom plan create failed code=${code} desc=${desc}`);
+      throw new BadRequestException(desc ? `לא ניתן לפתוח את דף התשלום כרגע (${code}: ${desc})` : "לא ניתן לפתוח את דף התשלום כרגע");
     }
     if (lowProfileId) {
       await this.prisma.user.update({ where: { id: user.id }, data: { planLowProfileId: lowProfileId } });
@@ -121,8 +125,9 @@ export class PlansService {
 
   async markPaid(lowProfileId: string, returnValue: string) {
     const cfg = this.cardcom();
-    const payId = returnValue.split(":")[0] || "";
-    const tierHint = returnValue.split(":")[1] || "";
+    const sep = returnValue.includes(":") ? ":" : "-";
+    const payId = returnValue.split(sep)[0] || "";
+    const tierHint = returnValue.split(sep)[1] || "";
     let row = lowProfileId
       ? await this.prisma.user.findFirst({ where: { planLowProfileId: lowProfileId } })
       : null;
@@ -187,7 +192,7 @@ export class PlansService {
       return JSON.parse(text) as Record<string, unknown>;
     } catch {
       this.log.warn(`cardcom non-json ${text.slice(0, 180)}`);
-      return {};
+      return { ResponseCode: res.status || -1, Description: text.slice(0, 180), raw: text.slice(0, 180) };
     }
   }
 }
