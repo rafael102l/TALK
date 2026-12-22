@@ -137,9 +137,6 @@ export class UsersService {
     if (viewer.id === userId) throw new BadRequestException("אי אפשר לשלוח טוק טוק לעצמך");
     const other = await this.prisma.user.findUnique({ where: { id: userId } });
     if (!other) throw new NotFoundException();
-    if (await this.hasPhone(viewer.id, other)) {
-      throw new BadRequestException("אפשר לשלוח ווקי טוקי");
-    }
     if (await this.walkieBlockedEither(viewer.id, other.id)) {
       throw new BadRequestException("המשתמש חסום");
     }
