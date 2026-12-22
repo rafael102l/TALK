@@ -925,6 +925,7 @@ export class RealtimeGateway implements OnGatewayConnection, OnGatewayDisconnect
   }
 
   emitToUser(userId: string, event: string, payload: unknown, retry = true): boolean {
+    payload = hideWalkiePhone(payload);
     const room = `user:${userId}`;
     if (!this.server?.sockets) {
       this.logger.debug(`Socket server not ready for ${event} user=${userId}`);
@@ -980,7 +981,7 @@ export class RealtimeGateway implements OnGatewayConnection, OnGatewayDisconnect
   }
 
   emitToChannel(channelId: string, event: string, payload: unknown) {
-    this.server.to(`channel:${channelId}`).emit(event, payload);
+    this.server.to(`channel:${channelId}`).emit(event, hideWalkiePhone(payload));
   }
 
   private async sessionStillValid(client: AuthedSocket) {
@@ -1645,8 +1646,9 @@ export class RealtimeGateway implements OnGatewayConnection, OnGatewayDisconnect
     const shops = await this.business.livePins().catch(() => []);
     for (const [id, person] of this.mapPeople) {
       const people: Array<{ id: string; name: string; lat: number; lng: number; kind: "person" | "business"; photo?: string | null }> = [];
+      const blocked = await this.walkieBlockedIds(id);
       for (const [otherId, other] of this.mapPeople) {
-        if (otherId === id || other.hidden) continue;
+        if (otherId === id || other.hidden || blocked.has(otherId)) continue;
         if (mapKm(person, other) > 40) continue;
         people.push({
           id: otherId,
@@ -1670,6 +1672,20 @@ export class RealtimeGateway implements OnGatewayConnection, OnGatewayDisconnect
         });
       }
       this.server.to(`user:${id}`).emit("map:near", { people });
+    }
+  }
+
+  private async walkieBlockedIds(ownerId: string) {
+    try {
+      const rows = await this.prisma.walkieBlock.findMany({
+        where: { OR: [{ ownerId }, { blockedId: ownerId }] },
+        select: { ownerId: true, blockedId: true },
+      });
+      const ids = new Set<string>();
+      for (const row of rows) ids.add(row.ownerId === ownerId ? row.blockedId : row.ownerId);
+      return ids;
+    } catch {
+      return new Set<string>();
     }
   }
 
@@ -1702,4 +1718,12 @@ function isWalkiePayload(payload: unknown) {
   if (!payload || typeof payload !== "object") return false;
   const row = payload as { kind?: unknown; type?: unknown };
   return row.kind === "walkie" || row.type === "walkie";
+}
+
+function hideWalkiePhone(payload: unknown) {
+  if (!isWalkiePayload(payload) || !payload || typeof payload !== "object") return payload;
+  const row = payload as { senderName?: unknown; senderPhone?: unknown };
+  const name = String(row.senderName || "").trim();
+  const phoneLike = /^\+?\d[\d\s()-]{6,}$/.test(name);
+  return { ...row, senderPhone: "", senderName: phoneLike ? "" : name };
 }

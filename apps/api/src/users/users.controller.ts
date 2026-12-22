@@ -40,6 +40,21 @@ export class UsersController {
     return this.users.tokTokInbox(user);
   }
 
+  @Get("toktok/outgoing")
+  tokTokOutgoing(@CurrentUser() user: User) {
+    return this.users.tokTokOutgoing(user);
+  }
+
+  @Get("walkie-blocks")
+  walkieBlocks(@CurrentUser() user: User) {
+    return this.users.listWalkieBlocks(user);
+  }
+
+  @Post("walkie-blocks/:userId/unblock")
+  unblockWalkie(@CurrentUser() user: User, @Param("userId") userId: string) {
+    return this.users.unblockWalkie(user, userId);
+  }
+
   @Post("toktok/:id/answer")
   answerTokTok(@CurrentUser() user: User, @Param("id") id: string, @Body() body: TokTokAnswerDto) {
     return this.users.answerTokTok(user, id, body.answer);

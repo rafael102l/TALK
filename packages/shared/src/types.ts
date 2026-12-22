@@ -66,6 +66,7 @@ export type MapPersonCard = {
   hasTheirPhone: boolean;
   walkieOpen: boolean;
   tokApproved?: boolean;
+  blocked?: boolean;
 };
 
 export type MapTokAsk = {

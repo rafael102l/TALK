@@ -92,6 +92,8 @@ model User {
   investments         Investment[]
   tokTokSent          MapTok[]             @relation("TokTokFrom")
   tokTokGot           MapTok[]             @relation("TokTokTo")
+  walkieBlocks        WalkieBlock[]        @relation("WalkieBlocks")
+  walkieBlockedBy     WalkieBlock[]        @relation("WalkieBlockedBy")
   pttQuota            PttQuota?
   pttQuotaLedgers     PttQuotaLedger[]
   pttRewardIntents    PttRewardIntent[]
@@ -176,6 +178,18 @@ model MapTok {
 
   @@unique([fromId, toId])
   @@index([toId, status])
+}
+
+model WalkieBlock {
+  id        String   @id @default(cuid())
+  ownerId   String
+  blockedId String
+  createdAt DateTime @default(now())
+  owner     User     @relation("WalkieBlocks", fields: [ownerId], references: [id], onDelete: Cascade)
+  blocked   User     @relation("WalkieBlockedBy", fields: [blockedId], references: [id], onDelete: Cascade)
+
+  @@unique([ownerId, blockedId])
+  @@index([blockedId])
 }
 
 enum InvestmentStatus {

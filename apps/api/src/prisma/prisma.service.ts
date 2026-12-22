@@ -148,6 +148,18 @@ export class PrismaService extends PrismaClient implements OnModuleInit, OnModul
         `CREATE UNIQUE INDEX IF NOT EXISTS "MapTok_fromId_toId_key" ON "MapTok"("fromId", "toId")`,
       );
       await this.$executeRawUnsafe(`CREATE INDEX IF NOT EXISTS "MapTok_toId_status_idx" ON "MapTok"("toId", "status")`);
+      await this.$executeRawUnsafe(`
+        CREATE TABLE IF NOT EXISTS "WalkieBlock" (
+          "id" TEXT PRIMARY KEY,
+          "ownerId" TEXT NOT NULL,
+          "blockedId" TEXT NOT NULL,
+          "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )
+      `);
+      await this.$executeRawUnsafe(
+        `CREATE UNIQUE INDEX IF NOT EXISTS "WalkieBlock_ownerId_blockedId_key" ON "WalkieBlock"("ownerId", "blockedId")`,
+      );
+      await this.$executeRawUnsafe(`CREATE INDEX IF NOT EXISTS "WalkieBlock_blockedId_idx" ON "WalkieBlock"("blockedId")`);
       await this.$executeRawUnsafe(
         `CREATE TABLE IF NOT EXISTS "CallDevice" (
           "userId" TEXT PRIMARY KEY,

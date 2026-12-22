@@ -61,8 +61,8 @@ export class UpdateProfileDto {
 }
 
 export class TokTokAnswerDto {
-  @IsIn(["approve", "decline"])
-  answer!: "approve" | "decline";
+  @IsIn(["approve", "decline", "block"])
+  answer!: "approve" | "decline" | "block";
 }
 
 export class PushTokenDto {

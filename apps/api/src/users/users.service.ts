@@ -113,8 +113,9 @@ export class UsersService {
     const hidden = other.id !== viewer.id && (await this.contacts.isBlockedBy(other.id, viewer.id));
     const hasMyPhone = other.id === viewer.id ? true : await this.hasPhone(other.id, viewer);
     const hasTheirPhone = other.id === viewer.id ? true : await this.hasPhone(viewer.id, other);
+    const blocked = other.id !== viewer.id && (await this.walkieBlockedEither(viewer.id, other.id));
     const tokApproved = other.id !== viewer.id && (await this.tokApproved(viewer.id, other.id));
-    const walkieOpen = hasTheirPhone || tokApproved;
+    const walkieOpen = !blocked && (hasTheirPhone || tokApproved);
     const showPhoto = other.id === viewer.id || other.mapShowPhoto !== false;
     return {
       id: other.id,
@@ -128,6 +129,7 @@ export class UsersService {
       hasTheirPhone,
       walkieOpen,
       tokApproved,
+      blocked,
     };
   }
 
@@ -138,9 +140,13 @@ export class UsersService {
     if (await this.hasPhone(viewer.id, other)) {
       throw new BadRequestException("אפשר לשלוח ווקי טוקי");
     }
+    if (await this.walkieBlockedEither(viewer.id, other.id)) {
+      throw new BadRequestException("המשתמש חסום");
+    }
     const prior = await this.prisma.mapTok.findUnique({
       where: { fromId_toId: { fromId: viewer.id, toId: other.id } },
     });
+    if (prior?.status === "APPROVED") throw new BadRequestException("אפשר לשלוח ווקי טוקי");
     if (!prior) await this.pttQuota.consumeTokTok(viewer, other.id);
     const row = await this.prisma.mapTok.upsert({
       where: { fromId_toId: { fromId: viewer.id, toId: other.id } },
@@ -158,36 +164,89 @@ export class UsersService {
   }
 
   async tokTokInbox(viewer: User): Promise<MapTokAsk[]> {
+    const blocked = await this.walkieBlockedIds(viewer.id);
     const rows = await this.prisma.mapTok.findMany({
       where: { toId: viewer.id, status: "PENDING" },
       include: { from: true },
       orderBy: { createdAt: "desc" },
       take: 20,
     });
-    return rows.map((row) => ({
-      id: row.id,
-      fromId: row.fromId,
-      name: row.from.displayName || "",
-      photo: toPublicUser(row.from).avatarUrl,
-    }));
+    return rows
+      .filter((row) => !blocked.has(row.fromId))
+      .map((row) => ({
+        id: row.id,
+        fromId: row.fromId,
+        name: row.from.displayName || "",
+        photo: toPublicUser(row.from).avatarUrl,
+      }));
   }
 
-  async answerTokTok(viewer: User, id: string, answer: "approve" | "decline") {
+  async tokTokOutgoing(viewer: User) {
+    const rows = await this.prisma.mapTok.findMany({
+      where: {
+        OR: [
+          { fromId: viewer.id, status: { in: ["PENDING", "APPROVED"] } },
+          { toId: viewer.id, status: "APPROVED" },
+        ],
+      },
+      select: { fromId: true, toId: true, status: true },
+    });
+    const pendingIds: string[] = [];
+    const approvedIds: string[] = [];
+    for (const row of rows) {
+      const peerId = row.fromId === viewer.id ? row.toId : row.fromId;
+      if (!peerId) continue;
+      if (row.status === "PENDING" && row.fromId === viewer.id) pendingIds.push(peerId);
+      if (row.status === "APPROVED") approvedIds.push(peerId);
+    }
+    return { pendingIds: [...new Set(pendingIds)], approvedIds: [...new Set(approvedIds)] };
+  }
+
+  async answerTokTok(viewer: User, id: string, answer: "approve" | "decline" | "block") {
     const row = await this.prisma.mapTok.findUnique({ where: { id } });
     if (!row || row.toId !== viewer.id) throw new NotFoundException();
+    if (row.status !== "PENDING") throw new BadRequestException("הבקשה כבר נענתה");
     const status = answer === "approve" ? "APPROVED" : "DECLINED";
     await this.prisma.mapTok.update({ where: { id }, data: { status } });
+    if (answer === "block") {
+      await this.prisma.walkieBlock.upsert({
+        where: { ownerId_blockedId: { ownerId: viewer.id, blockedId: row.fromId } },
+        create: { ownerId: viewer.id, blockedId: row.fromId },
+        update: {},
+      });
+    }
     const payload = {
       id: row.id,
       fromId: row.fromId,
       toId: viewer.id,
       approved: answer === "approve",
+      blocked: answer === "block",
       name: viewer.displayName || "",
       photo: toPublicUser(viewer).avatarUrl,
     };
     this.realtime.emitToUser(row.fromId, SOCKET_EVENTS.MAP_TOKTOK_ANSWER, payload);
     this.realtime.emitToUser(viewer.id, SOCKET_EVENTS.MAP_TOKTOK_ANSWER, payload);
     return { ok: true, status };
+  }
+
+  async listWalkieBlocks(viewer: User) {
+    const rows = await this.prisma.walkieBlock.findMany({
+      where: { ownerId: viewer.id },
+      include: { blocked: true },
+      orderBy: { createdAt: "desc" },
+    });
+    return rows.map((row) => ({
+      id: row.blocked.id,
+      name: row.blocked.displayName || "",
+      photo: toPublicUser(row.blocked).avatarUrl,
+    }));
+  }
+
+  async unblockWalkie(viewer: User, userId: string) {
+    await this.prisma.walkieBlock.deleteMany({
+      where: { ownerId: viewer.id, blockedId: userId },
+    });
+    return this.listWalkieBlocks(viewer);
   }
 
   private async hasPhone(ownerId: string, viewer: User) {
@@ -199,6 +258,30 @@ export class UsersService {
       select: { id: true },
     });
     return Boolean(row);
+  }
+
+  private async walkieBlockedEither(a: string, b: string) {
+    if (!a || !b || a === b) return false;
+    const row = await this.prisma.walkieBlock.findFirst({
+      where: {
+        OR: [
+          { ownerId: a, blockedId: b },
+          { ownerId: b, blockedId: a },
+        ],
+      },
+      select: { id: true },
+    });
+    return Boolean(row);
+  }
+
+  private async walkieBlockedIds(ownerId: string) {
+    const rows = await this.prisma.walkieBlock.findMany({
+      where: { OR: [{ ownerId }, { blockedId: ownerId }] },
+      select: { ownerId: true, blockedId: true },
+    });
+    const ids = new Set<string>();
+    for (const row of rows) ids.add(row.ownerId === ownerId ? row.blockedId : row.ownerId);
+    return ids;
   }
 
   private async tokApproved(a: string, b: string) {
