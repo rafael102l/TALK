@@ -71,6 +71,8 @@ model User {
   mapGender        String?
   mapCity          String?
   mapNation        String?
+  /** When false, the map pin and map card hide this user's photo. */
+  mapShowPhoto     Boolean          @default(true)
   /** private | business | empty until the first signup choice. */
   accountKind      String           @default("private")
   businessPaidUntil DateTime?

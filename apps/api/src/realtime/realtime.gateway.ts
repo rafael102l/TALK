@@ -1595,25 +1595,30 @@ export class RealtimeGateway implements OnGatewayConnection, OnGatewayDisconnect
   }
 
   /** People currently sharing a point on the area map. Name and position only. */
-  private readonly mapPeople = new Map<string, { name: string; lat: number; lng: number; at: number; hidden?: boolean }>();
+  private readonly mapPeople = new Map<string, { name: string; lat: number; lng: number; at: number; hidden?: boolean; photo?: string | null }>();
 
   @SubscribeMessage("map:here")
   async mapHere(
     @ConnectedSocket() client: AuthedSocket,
-    @MessageBody() body: { lat?: number; lng?: number },
+    @MessageBody() body: { lat?: number; lng?: number; showPhoto?: boolean },
   ) {
     if (!client.userId) return { ok: false };
     const lat = Number(body?.lat);
     const lng = Number(body?.lng);
     if (!Number.isFinite(lat) || !Number.isFinite(lng)) return { ok: false };
     if (lat < -85 || lat > 85 || lng < -180 || lng > 180) return { ok: false };
-    const user = await this.prisma.user.findUnique({ where: { id: client.userId }, select: { accountKind: true } });
+    const user = await this.prisma.user.findUnique({
+      where: { id: client.userId },
+      select: { accountKind: true, avatarUrl: true, mapShowPhoto: true },
+    });
+    const showPhoto = body?.showPhoto !== false && user?.mapShowPhoto !== false && Boolean(user?.avatarUrl);
     this.mapPeople.set(client.userId, {
       name: mapPublicName(client.displayName),
       lat,
       lng,
       at: Date.now(),
       hidden: user?.accountKind === "business",
+      photo: showPhoto && user?.avatarUrl ? this.storage.publicUrl(user.avatarUrl) : null,
     });
     void this.pushMapNear();
     return { ok: true };
@@ -1649,6 +1654,7 @@ export class RealtimeGateway implements OnGatewayConnection, OnGatewayDisconnect
           lat: other.lat,
           lng: other.lng,
           kind: "person" as const,
+          photo: other.photo || null,
         });
       }
       for (const shop of shops) {

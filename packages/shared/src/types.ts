@@ -28,6 +28,7 @@ export type PublicUser = {
   mapGender?: "male" | "female" | null;
   mapCity?: string | null;
   mapNation?: string | null;
+  mapShowPhoto?: boolean;
   /** Empty until the first signup choice. Existing accounts stay private. */
   accountKind?: "private" | "business" | null;
   businessPaid?: boolean;
@@ -64,6 +65,7 @@ export type MapPersonCard = {
   hasMyPhone: boolean;
   hasTheirPhone: boolean;
   walkieOpen: boolean;
+  tokApproved?: boolean;
 };
 
 export type MapTokAsk = {

@@ -1,5 +1,5 @@
 import { Transform } from "class-transformer";
-import { IsEmail, IsIn, IsInt, IsOptional, IsString, Max, MaxLength, Min, MinLength } from "class-validator";
+import { IsBoolean, IsEmail, IsIn, IsInt, IsOptional, IsString, Max, MaxLength, Min, MinLength } from "class-validator";
 import { LANGUAGES } from "@talk/shared";
 
 const codes = LANGUAGES.map((l) => l.code);
@@ -54,6 +54,10 @@ export class UpdateProfileDto {
   @IsString()
   @MaxLength(2)
   mapNation?: string | null;
+
+  @IsOptional()
+  @IsBoolean()
+  mapShowPhoto?: boolean;
 }
 
 export class TokTokAnswerDto {

@@ -80,6 +80,7 @@ export class UsersService {
       mapGender?: "male" | "female" | null;
       mapCity?: string | null;
       mapNation?: string | null;
+      mapShowPhoto?: boolean;
     },
   ) {
     const lang = data.speakLang || data.listenLang;
@@ -99,6 +100,7 @@ export class UsersService {
         ...(data.mapGender !== undefined ? { mapGender: data.mapGender } : {}),
         ...(data.mapCity !== undefined ? { mapCity: data.mapCity?.trim() || null } : {}),
         ...(data.mapNation !== undefined ? { mapNation: data.mapNation?.trim().toUpperCase() || null } : {}),
+        ...(data.mapShowPhoto !== undefined ? { mapShowPhoto: Boolean(data.mapShowPhoto) } : {}),
       },
     });
     forgetUser(updated.id);
@@ -111,11 +113,13 @@ export class UsersService {
     const hidden = other.id !== viewer.id && (await this.contacts.isBlockedBy(other.id, viewer.id));
     const hasMyPhone = other.id === viewer.id ? true : await this.hasPhone(other.id, viewer);
     const hasTheirPhone = other.id === viewer.id ? true : await this.hasPhone(viewer.id, other);
-    const walkieOpen = hasMyPhone || hasTheirPhone || (await this.tokApproved(viewer.id, other.id));
+    const tokApproved = other.id !== viewer.id && (await this.tokApproved(viewer.id, other.id));
+    const walkieOpen = hasTheirPhone || tokApproved;
+    const showPhoto = other.id === viewer.id || other.mapShowPhoto !== false;
     return {
       id: other.id,
       name: other.displayName || "",
-      photo: hidden ? null : toPublicUser(other).avatarUrl,
+      photo: hidden || !showPhoto ? null : toPublicUser(other).avatarUrl,
       age: other.mapAge ?? null,
       gender: other.mapGender === "female" || other.mapGender === "male" ? other.mapGender : null,
       city: other.mapCity ?? null,
@@ -123,6 +127,7 @@ export class UsersService {
       hasMyPhone,
       hasTheirPhone,
       walkieOpen,
+      tokApproved,
     };
   }
 
@@ -130,7 +135,7 @@ export class UsersService {
     if (viewer.id === userId) throw new BadRequestException("אי אפשר לשלוח טוק טוק לעצמך");
     const other = await this.prisma.user.findUnique({ where: { id: userId } });
     if (!other) throw new NotFoundException();
-    if ((await this.hasPhone(other.id, viewer)) || (await this.hasPhone(viewer.id, other))) {
+    if (await this.hasPhone(viewer.id, other)) {
       throw new BadRequestException("אפשר לשלוח ווקי טוקי");
     }
     const prior = await this.prisma.mapTok.findUnique({
