@@ -1596,12 +1596,12 @@ export class RealtimeGateway implements OnGatewayConnection, OnGatewayDisconnect
   }
 
   /** People currently sharing a point on the area map. Name and position only. */
-  private readonly mapPeople = new Map<string, { name: string; lat: number; lng: number; at: number; hidden?: boolean; photo?: string | null }>();
+  private readonly mapPeople = new Map<string, { name: string; lat: number; lng: number; at: number; hidden?: boolean; photo?: string | null; mood?: string }>();
 
   @SubscribeMessage("map:here")
   async mapHere(
     @ConnectedSocket() client: AuthedSocket,
-    @MessageBody() body: { lat?: number; lng?: number; showPhoto?: boolean },
+    @MessageBody() body: { lat?: number; lng?: number; showPhoto?: boolean; mood?: string },
   ) {
     if (!client.userId) return { ok: false };
     const lat = Number(body?.lat);
@@ -1613,6 +1613,8 @@ export class RealtimeGateway implements OnGatewayConnection, OnGatewayDisconnect
       select: { accountKind: true, avatarUrl: true, mapShowPhoto: true },
     });
     const showPhoto = body?.showPhoto !== false && user?.mapShowPhoto !== false && Boolean(user?.avatarUrl);
+    const prev = this.mapPeople.get(client.userId);
+    const mood = body?.mood === undefined ? prev?.mood || "" : mapPublicMood(body.mood);
     this.mapPeople.set(client.userId, {
       name: mapPublicName(client.displayName),
       lat,
@@ -1620,6 +1622,7 @@ export class RealtimeGateway implements OnGatewayConnection, OnGatewayDisconnect
       at: Date.now(),
       hidden: user?.accountKind === "business",
       photo: showPhoto && user?.avatarUrl ? this.storage.publicUrl(user.avatarUrl) : null,
+      mood,
     });
     void this.pushMapNear();
     return { ok: true };
@@ -1645,7 +1648,7 @@ export class RealtimeGateway implements OnGatewayConnection, OnGatewayDisconnect
     }
     const shops = await this.business.livePins().catch(() => []);
     for (const [id, person] of this.mapPeople) {
-      const people: Array<{ id: string; name: string; lat: number; lng: number; kind: "person" | "business"; photo?: string | null }> = [];
+      const people: Array<{ id: string; name: string; lat: number; lng: number; kind: "person" | "business"; photo?: string | null; mood?: string }> = [];
       const blocked = await this.walkieBlockedIds(id);
       for (const [otherId, other] of this.mapPeople) {
         if (otherId === id || other.hidden || blocked.has(otherId)) continue;
@@ -1657,6 +1660,7 @@ export class RealtimeGateway implements OnGatewayConnection, OnGatewayDisconnect
           lng: other.lng,
           kind: "person" as const,
           photo: other.photo || null,
+          mood: other.mood || "",
         });
       }
       for (const shop of shops) {
@@ -1702,6 +1706,13 @@ function mapPublicName(raw?: string) {
   const name = (raw || "").trim();
   if (!name || /^\+?\d[\d\s()-]{6,}$/.test(name)) return "";
   return name.slice(0, 40);
+}
+
+const MAP_MOODS = new Set(["😊", "😄", "😍", "😂", "😎", "😴", "😢", "😡", "🤗", "👍", "🙏", "❤️", "🔥", "🎉"]);
+
+function mapPublicMood(raw?: string) {
+  const mood = (raw || "").trim();
+  return MAP_MOODS.has(mood) ? mood : "";
 }
 
 function mapKm(a: { lat: number; lng: number }, b: { lat: number; lng: number }) {
